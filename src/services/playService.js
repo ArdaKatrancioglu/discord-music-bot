@@ -247,6 +247,7 @@ async function processPlayRequest(client, message, query, trace) {
   try {
     metadataResult = await fetchMetadataWithFallback(input, {
       excludeVideoIds: repeatState.excludedVideoIds,
+      trace,
       onAttempt: (attempt) => {
         recordMetadataAttempt({
           useCookies: attempt.useCookies,
@@ -316,6 +317,7 @@ async function processPlayRequest(client, message, query, trace) {
       titleSan,
       url,
       filenameTemplate,
+      trace,
       onRetry: async ({ failedAttempt }) => {
         console.warn('[Download Retry]', failedAttempt);
         await respond('Taking a little longer. Trying again…');

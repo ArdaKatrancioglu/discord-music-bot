@@ -14,6 +14,7 @@ const NOOP_TRACE = Object.freeze({
   start: () => noop,
   record: noop,
   skip: noop,
+  unavailable: noop,
   measure: (_stage, operation) => operation(),
   setCacheHit: noop,
   setTrack: noop,
@@ -75,8 +76,8 @@ class PlayTrace {
     this.finished = false;
   }
 
-  log(stage, durationText, details) {
-    const elapsed = formatMs(this.now() - this.receivedAt);
+  log(stage, durationText, details, endedAt = this.now()) {
+    const elapsed = formatMs(endedAt - this.receivedAt);
     this.write(
       `[PERF][${this.id}] ${stage.padEnd(25)}${durationText.padStart(12)}  elapsed=${elapsed}ms` +
         formatDetails({ ...details, track: this.trackId })
@@ -87,8 +88,13 @@ class PlayTrace {
     this.log(stage, '-', details);
   }
 
-  record(stage, durationMs, details) {
-    this.log(stage, `${formatMs(durationMs)} ms`, { status: 'ok', ...details });
+  record(stage, durationMs, details, endedAt) {
+    this.log(stage, `${formatMs(durationMs)} ms`, { status: 'ok', ...details }, endedAt);
+  }
+
+  // The stage may have happened, but nothing observable reveals its duration.
+  unavailable(stage, reason, details) {
+    this.log(stage, '-', { status: 'unavailable', reason, ...details });
   }
 
   skip(stages, reason, details) {

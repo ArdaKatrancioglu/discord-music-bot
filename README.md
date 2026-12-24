@@ -230,6 +230,17 @@ docker logs discord-music-bot 2>&1 | grep -E 'PERF.*status=(failed|cancelled)'
 - `metadata` includes the YouTube search for text requests because yt-dlp does both in one
   process. `audio_ready` covers all download attempts. `discord_status` is time spent awaiting
   Discord status messages.
+- yt-dlp runs are broken down using the output they already print. Each line has
+  `process=metadata|download` and `attempt=N`, and appears when that run ends or as it happens:
+  - `process_spawn`, `process_first_output`, `process_startup` (launch until extraction starts)
+  - `remote_prepare`, split into `remote_request` lines (web page, player API, PO token, JS challenge)
+  - `format_resolution`, including one `format_test` per `--check-formats` test download
+  - `transfer_wait` (format chosen until first media bytes), `transfer`, `post_processing`
+  - `process_exit` (last output until exit), `process_cleanup` (exit until pipes closed), `process_total`
+  - `filesystem` for the bot's own file checks; `op=stat-output` has the exact file size
+- `status=unavailable` means nothing observable reveals that duration. Metadata runs print only
+  their result, so their startup, request and format stages are unavailable; `process_result` is
+  the time until that result starts arriving. yt-dlp never reports its own file operations.
 - `*_queue_wait` is time spent behind other requests and in the rate-limit gap.
 - `ffmpeg_init` is only the process launch. Decoding up to the first packet is in `player_playing`.
 - Queued tracks log `queue_wait`, and their summary adds `total_without_queue_wait`. The summary

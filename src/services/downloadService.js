@@ -5,6 +5,8 @@ const { performance } = require('perf_hooks');
 const { resolveBinary, ffmpegPath, ytDlpPath } = require('../core/binaries');
 const { musicDir } = require('../core/musicIndex');
 const { MEDIA_FILE_PATTERN } = require('../core/libraryPaths');
+const { observeYtDlp } = require('../core/ytDlpTiming');
+const { NOOP_TRACE } = require('./perfService');
 
 const AUDIO_ONLY_FORMAT = 'bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio';
 const ANY_AUDIO_FORMAT = 'bestaudio*/best*[acodec!=none]/best';
@@ -152,11 +154,19 @@ function runYtDlpDownload({
   useAria2c = false,
   alternateClients = false,
   outputDir = musicDir,
-  useCookies
+  useCookies,
+  trace = NOOP_TRACE,
+  attempt = 1
 }) {
+  const details = { process: 'download', attempt };
   return new Promise((resolve, reject) => {
     const cookiesPath = path.join(process.cwd(), 'cookies.txt');
-    const hasCookies = fs.existsSync(cookiesPath) && fs.statSync(cookiesPath).size > 0;
+    const hasCookies = trace.measure(
+      'filesystem',
+      () => fs.existsSync(cookiesPath) && fs.statSync(cookiesPath).size > 0,
+      null,
+      { op: 'check-cookies', ...details }
+    );
 
     const dlArgs = [
       '--newline',
@@ -194,9 +204,11 @@ function runYtDlpDownload({
       dlArgs.splice(1, 0, '--downloader', 'aria2c', '--downloader-args', 'aria2c:-x 8 -k 1M');
     }
 
-    const dl = spawn(ytDlpPath, dlArgs, {
-      stdio: ['ignore', 'pipe', 'pipe']
-    });
+    const dl = observeYtDlp(trace, details, () =>
+      spawn(ytDlpPath, dlArgs, {
+        stdio: ['ignore', 'pipe', 'pipe']
+      })
+    );
 
     let stderrData = '';
     let stdoutData = '';
@@ -290,7 +302,15 @@ async function callAttemptCallback(callback, payload) {
   }
 }
 
-async function downloadTrack({ id, titleSan, url, filenameTemplate, onRetry, onAttempt }) {
+async function downloadTrack({
+  id,
+  titleSan,
+  url,
+  filenameTemplate,
+  onRetry,
+  onAttempt,
+  trace = NOOP_TRACE
+}) {
   const attempts = [];
   const attemptHistory = [];
   const plan = buildDownloadAttemptPlan();
@@ -300,9 +320,12 @@ async function downloadTrack({ id, titleSan, url, filenameTemplate, onRetry, onA
   for (let index = 0; index < plan.length; index++) {
     const { strategyKey, strategy, useCookies } = plan[index];
     const started = performance.now();
+    const details = { process: 'download', attempt: index + 1 };
 
     try {
       await runYtDlpDownload({
+        trace,
+        attempt: index + 1,
         url,
         filenameTemplate,
         format: strategy.format,
@@ -312,7 +335,12 @@ async function downloadTrack({ id, titleSan, url, filenameTemplate, onRetry, onA
           strategy !== DOWNLOAD_STRATEGIES.preferredAudio &&
           process.env.USE_ARIA2C_FOR_VIDEO_FALLBACK === 'true'
       });
-      const file = findDownloadedFile({ id, titleSan });
+      const file = trace.measure(
+        'filesystem',
+        () => findDownloadedFile({ id, titleSan }),
+        (found) => ({ found: Boolean(found) }),
+        { op: 'find-output', ...details }
+      );
       if (!file) {
         throw {
           code: 0,
@@ -321,7 +349,12 @@ async function downloadTrack({ id, titleSan, url, filenameTemplate, onRetry, onA
           format: strategy.format
         };
       }
-      const bytes = fs.statSync(path.join(musicDir, file)).size;
+      const bytes = trace.measure(
+        'filesystem',
+        () => fs.statSync(path.join(musicDir, file)).size,
+        (size) => ({ bytes: size }),
+        { op: 'stat-output', ...details }
+      );
       successfulAttempt = {
         strategyKey,
         strategy: strategy.name,
@@ -376,7 +409,12 @@ async function downloadTrack({ id, titleSan, url, filenameTemplate, onRetry, onA
     }
   }
 
-  const file = findDownloadedFile({ id, titleSan });
+  const file = trace.measure(
+    'filesystem',
+    () => findDownloadedFile({ id, titleSan }),
+    (found) => ({ found: Boolean(found) }),
+    { op: 'confirm-output', process: 'download' }
+  );
 
   if (!file) {
     const diagnostic = attempts

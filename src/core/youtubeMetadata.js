@@ -3,6 +3,8 @@ const path = require('path');
 const { spawn } = require('child_process');
 const { performance } = require('perf_hooks');
 const { ytDlpPath } = require('./binaries');
+const { observeYtDlp } = require('./ytDlpTiming');
+const { NOOP_TRACE } = require('../services/perfService');
 
 function hasCookiesFile() {
   const cookiesPath = path.join(process.cwd(), 'cookies.txt');
@@ -57,10 +59,17 @@ function selectMetadataResult(output, excludeVideoIds = new Set()) {
   return selected;
 }
 
-function fetchMetadata(input, { excludeVideoIds = new Set(), useCookies } = {}) {
+function fetchMetadata(
+  input,
+  { excludeVideoIds = new Set(), useCookies, trace = NOOP_TRACE, attempt = 1 } = {}
+) {
+  const details = { process: 'metadata', attempt };
   return new Promise((resolve, reject) => {
     const cookiesPath = path.join(process.cwd(), 'cookies.txt');
-    const hasCookies = hasCookiesFile();
+    const hasCookies = trace.measure('filesystem', hasCookiesFile, null, {
+      op: 'check-cookies',
+      ...details
+    });
     const args = ['--no-playlist', '--dump-json', '--encoding', 'utf-8', '--js-runtimes', 'node'];
 
     const shouldUseCookies = useCookies ?? process.env.USE_COOKIES === 'true';
@@ -70,9 +79,11 @@ function fetchMetadata(input, { excludeVideoIds = new Set(), useCookies } = {}) 
 
     args.push(input);
 
-    const proc = spawn(ytDlpPath, args, {
-      env: { ...process.env, PYTHONIOENCODING: 'utf-8' }
-    });
+    const proc = observeYtDlp(trace, details, () =>
+      spawn(ytDlpPath, args, {
+        env: { ...process.env, PYTHONIOENCODING: 'utf-8' }
+      })
+    );
 
     proc.stdout.setEncoding('utf8');
     proc.stderr.setEncoding('utf8');
@@ -96,7 +107,12 @@ function fetchMetadata(input, { excludeVideoIds = new Set(), useCookies } = {}) 
       }
 
       try {
-        const json = selectMetadataResult(out, excludeVideoIds);
+        const json = trace.measure(
+          'metadata_parse',
+          () => selectMetadataResult(out, excludeVideoIds),
+          null,
+          details
+        );
 
         resolve({
           id: json.title,
@@ -134,7 +150,8 @@ async function fetchMetadataWithFallback(
     excludeVideoIds = new Set(),
     onAttempt,
     fetcher = fetchMetadata,
-    cookiesAvailable = hasCookiesFile()
+    cookiesAvailable = hasCookiesFile(),
+    trace = NOOP_TRACE
   } = {}
 ) {
   const cookieModes = cookiesAvailable ? [false, true] : [false];
@@ -144,7 +161,12 @@ async function fetchMetadataWithFallback(
   for (const useCookies of cookieModes) {
     const started = performance.now();
     try {
-      const metadata = await fetcher(input, { excludeVideoIds, useCookies });
+      const metadata = await fetcher(input, {
+        excludeVideoIds,
+        useCookies,
+        trace,
+        attempt: attempts.length + 1
+      });
       const attempt = {
         useCookies,
         success: true,
