@@ -206,6 +206,39 @@ project/
 - `!stats` includes in-memory latency metrics for the previous 180 seconds. Existing
   persistent request/playback analytics remain separate.
 
+### Performance logging
+
+Set `PERF_LOGGING=true` in `.env` and recreate the container (`docker compose up -d`) to log
+how long each stage takes between receiving a play command and the player starting. It is off
+by default. Lines go to stdout:
+
+```
+[PERF][req-1a2b3c4d] metadata                       421.3 ms  elapsed=440.8ms status=ok includes_search=true attempts=1
+[PERF][req-1a2b3c4d] SUMMARY total=1548.0ms outcome=playing cache_hit=false playback=immediate voice_ready=true track=<id>
+```
+
+```sh
+docker logs -f discord-music-bot 2>&1 | grep --line-buffered '\[PERF\]'  # follow live
+docker logs discord-music-bot 2>&1 | grep 'req-1a2b3c4d'                 # one request
+docker logs --since 24h discord-music-bot 2>&1 | grep 'PERF.*SUMMARY'    # totals
+docker logs discord-music-bot 2>&1 | grep -E 'PERF.*status=(failed|cancelled)'
+```
+
+- The first number is the stage's own duration; `elapsed` is the time since the command when it
+  ended, so a stage started at `elapsed - duration`. Stages nest and overlap: do not add them up.
+- `status` is `ok`, `failed`, `cancelled` or `skipped`; lookups also report `cache=hit|miss`.
+- `metadata` includes the YouTube search for text requests because yt-dlp does both in one
+  process. `audio_ready` covers all download attempts. `discord_status` is time spent awaiting
+  Discord status messages.
+- `*_queue_wait` is time spent behind other requests and in the rate-limit gap.
+- `ffmpeg_init` is only the process launch. Decoding up to the first packet is in `player_playing`.
+- Queued tracks log `queue_wait`, and their summary adds `total_without_queue_wait`. The summary
+  is printed when the track finally starts, or when it is removed from the queue.
+- `Playing` is a server-side proxy for first audio. The player can report it before the voice
+  connection is ready; the summary then has `voice_ready=false`, and the later
+  `playing_voice_wait` line's `elapsed` shows when audio could actually be sent.
+- Lyrics load alongside playback and may be logged after the summary.
+
 ## Legal Notice
 
 This bot is created **solely for personal, non-commercial use**.

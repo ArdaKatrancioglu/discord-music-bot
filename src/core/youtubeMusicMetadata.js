@@ -1,5 +1,6 @@
 const fs = require('fs');
 const { atomicWrite } = require('./atomicFile');
+const { NOOP_TRACE, describeError } = require('../services/perfService');
 
 const DAY = 86400000;
 const asText = (value) => (typeof value === 'string' ? value : value?.toString?.() || '');
@@ -133,42 +134,60 @@ class YouTubeMusicResolver {
     }
   }
 
-  request(operation) {
+  request(operation, { trace = NOOP_TRACE, ...details } = {}) {
+    const endWait = trace.start('music_queue_wait', details);
     const run = async () => {
       const gap = this.lastRequest + this.minGapMs - Date.now();
       if (gap > 0) await new Promise((resolve) => setTimeout(resolve, gap));
       this.lastRequest = Date.now();
-      return operation();
+      endWait({ rate_limit_gap_ms: Math.max(0, gap) });
+      return trace.measure('music_api', operation, null, details);
     };
     const result = this.queue.then(run, run);
     this.queue = result.catch(() => {});
     return result;
   }
 
-  async resolve(track, { refresh = false } = {}) {
-    if (!/^[A-Za-z0-9_-]{11}$/.test(track.id || '')) return null;
+  async resolve(track, { refresh = false, trace = NOOP_TRACE } = {}) {
+    if (!/^[A-Za-z0-9_-]{11}$/.test(track.id || '')) {
+      trace.skip('music_enrichment', 'invalid-video-id');
+      return null;
+    }
+    const endEnrichment = trace.start('music_enrichment');
     const cached = this.cache[track.id];
-    if (!refresh && cached && Date.now() - cached.at < (cached.metadata ? 30 * DAY : DAY))
+    if (!refresh && cached && Date.now() - cached.at < (cached.metadata ? 30 * DAY : DAY)) {
+      endEnrichment({ cache: 'hit', matched: Boolean(cached.metadata) });
       return cached.metadata
         ? {
           ...cached.metadata,
           title: cleanMusicTitle(cached.metadata.title, cached.metadata.artists)
         }
         : null;
+    }
     let lastError;
     for (let attempt = 0; attempt <= this.retries; attempt++) {
+      const details = { trace, attempt: attempt + 1 };
+      const endAttempt = trace.start('music_attempt', { attempt: attempt + 1 });
       try {
-        if (!this.client) this.client = this.createClient();
+        if (!this.client)
+          this.client = trace.measure('music_client_init', () => this.createClient());
         const client = await this.client;
-        const info = await this.request(() => client.getInfo(track.id));
-        const panel = await this.request(() => info.getUpNext(false));
+        const info = await this.request(() => client.getInfo(track.id), {
+          ...details,
+          op: 'get-info'
+        });
+        const panel = await this.request(() => info.getUpNext(false), {
+          ...details,
+          op: 'get-up-next'
+        });
         const match = matchWatchTrack(track.id, panel?.contents);
         let metadata = match?.metadata || null;
         let musicItem = match?.item;
         if (metadata && !metadata.album && client.search) {
           try {
-            const results = await this.request(() =>
-              client.search(`${metadata.title} ${metadata.artist}`, { type: 'song' })
+            const results = await this.request(
+              () => client.search(`${metadata.title} ${metadata.artist}`, { type: 'song' }),
+              { ...details, op: 'search' }
             );
             const candidate = validatedSearchMatch(
               results.songs?.contents,
@@ -185,7 +204,10 @@ class YouTubeMusicResolver {
         }
         if (metadata && musicItem.album?.id) {
           try {
-            const album = await this.request(() => client.getAlbum(musicItem.album.id));
+            const album = await this.request(() => client.getAlbum(musicItem.album.id), {
+              ...details,
+              op: 'get-album'
+            });
             const yearText = asText(album.header?.year || album.header?.subtitle);
             const year = yearText.match(/\b(?:19|20)\d{2}\b/);
             if (!metadata.year && year) metadata.year = Number(year[0]);
@@ -198,15 +220,22 @@ class YouTubeMusicResolver {
           }
         }
         this.cache[track.id] = { at: Date.now(), metadata };
-        if (this.cachePath) atomicWrite(this.cachePath, JSON.stringify(this.cache, null, 2));
+        if (this.cachePath)
+          trace.measure('music_cache_write', () =>
+            atomicWrite(this.cachePath, JSON.stringify(this.cache, null, 2))
+          );
+        endAttempt();
+        endEnrichment({ cache: 'miss', matched: Boolean(metadata) });
         return metadata;
       } catch (error) {
         lastError = error;
+        endAttempt(describeError(error));
         this.client = null;
       }
     }
     // Transport failures are not negative matches and must be retryable on the next run.
     console.warn(`[YouTube Music] ${track.id}: ${lastError?.message || 'lookup failed'}`);
+    endEnrichment({ cache: 'miss', status: 'failed' });
     return null;
   }
 }

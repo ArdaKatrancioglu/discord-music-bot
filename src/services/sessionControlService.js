@@ -4,6 +4,7 @@ const { clearAutoplayTimer } = require('./autoplaySchedulerService');
 const { clearIdleDisconnectTimer } = require('../core/sessionManager');
 const { stopLyricsWorker, wakeLyricsWorker } = require('./lyricsService');
 const { recordPlaybackEnd } = require('./analyticsService');
+const { cancelQueuedTraces } = require('./perfService');
 const { formatTrackName } = require('../utils/titleUtils');
 
 function pauseSession(session) {
@@ -40,6 +41,7 @@ function stopSession(session) {
   clearAutoplayTimer(session);
   clearIdleDisconnectTimer(session);
   stopLyricsWorker(session);
+  cancelQueuedTraces(session.queue, 'session-stopped');
   session.queue = [];
 
   session.repeatCache = false;

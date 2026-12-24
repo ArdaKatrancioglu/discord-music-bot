@@ -13,6 +13,14 @@ const {
 } = require('../services/autoplaySchedulerService');
 const { startLyricsWorker, stopLyricsWorker } = require('../services/lyricsService');
 const { recordPlaybackEnd, recordPlaybackStart } = require('../services/analyticsService');
+const {
+  NOOP_TRACE,
+  cancelQueuedTraces,
+  measureAudioResource,
+  takeTrace,
+  watchPlayback,
+  watchVoiceReady
+} = require('../services/perfService');
 
 const sessions = new Map();
 const retainedPlayerUis = new Map();
@@ -125,12 +133,18 @@ function attachPlayerEvents(guildId) {
   });
 }
 
-function createSession(guildId, channelId, adapterCreator) {
-  const connection = joinVoiceChannel({
-    channelId,
-    guildId,
-    adapterCreator
-  });
+function connectVoice(guildId, channelId, adapterCreator, trace) {
+  return trace.measure('voice_connect', () =>
+    joinVoiceChannel({
+      channelId,
+      guildId,
+      adapterCreator
+    })
+  );
+}
+
+function createSession(guildId, channelId, adapterCreator, trace) {
+  const connection = connectVoice(guildId, channelId, adapterCreator, trace);
 
   const player = createAudioPlayer();
   connection.subscribe(player);
@@ -198,11 +212,13 @@ function createSession(guildId, channelId, adapterCreator) {
   return session;
 }
 
-function ensureSession(guildId, channelId, adapterCreator) {
+function ensureSession(guildId, channelId, adapterCreator, trace = NOOP_TRACE) {
   let session = sessions.get(guildId);
 
   if (!session || session.disconnecting) {
-    return createSession(guildId, channelId, adapterCreator);
+    session = createSession(guildId, channelId, adapterCreator, trace);
+    watchVoiceReady(trace, session.connection);
+    return session;
   }
 
   if (
@@ -215,22 +231,24 @@ function ensureSession(guildId, channelId, adapterCreator) {
       // Rejoining can continue when the old connection is already gone.
     }
 
-    const connection = joinVoiceChannel({
-      channelId,
-      guildId,
-      adapterCreator
-    });
+    const connection = connectVoice(guildId, channelId, adapterCreator, trace);
 
     connection.subscribe(session.player);
     session.connection = connection;
+  } else {
+    trace.skip('voice_connect', 'existing-connection');
   }
+  watchVoiceReady(trace, session.connection);
 
   return session;
 }
 
 async function playNext(guildId) {
   const session = sessions.get(guildId);
-  if (!session || session.disconnecting) return;
+  if (!session || session.disconnecting) {
+    cancelQueuedTraces(session?.queue, 'session-closed');
+    return;
+  }
 
   const channel = session.lastChannel;
   clearIdleDisconnectTimer(session);
@@ -271,6 +289,8 @@ async function playNext(guildId) {
 
   if (!track) return;
 
+  const trace = takeTrace(track);
+  trace.markDequeued();
   session.currentTrack = track;
   session.playbackGeneration++;
   session.trackStartedAt = Date.now();
@@ -298,20 +318,31 @@ async function playNext(guildId) {
 
   const isWebm = track.filePath.endsWith('.webm');
 
-  const resource = createAudioResource(track.filePath, {
-    inputType: isWebm ? StreamType.WebmOpus : StreamType.Arbitrary
+  const resource = measureAudioResource(trace, () =>
+    createAudioResource(track.filePath, {
+      inputType: isWebm ? StreamType.WebmOpus : StreamType.Arbitrary
+    })
+  );
+  const generation = session.playbackGeneration;
+  watchPlayback(trace, {
+    player: session.player,
+    connection: session.connection,
+    resource,
+    isCurrent: () => session.currentTrack === track && session.playbackGeneration === generation
   });
   session.player.play(resource);
   recordPlaybackStart(session, track);
 
   const { startPlayerUi } = require('../services/playerUiService');
   startPlayerUi(session, channel).catch(() => {});
-  if (session.lyricsEnabled) startLyricsWorker(session);
+  if (session.lyricsEnabled) startLyricsWorker(session, trace);
+  else trace.skip('lyrics', 'disabled');
 }
 
 function destroyAllConnections() {
   for (const [, session] of sessions.entries()) {
     recordPlaybackEnd(session, 'shutdown');
+    cancelQueuedTraces(session.queue, 'shutdown');
     clearAutoplayTimer(session);
     clearIdleDisconnectTimer(session);
     session.lyricsEnabled = false;

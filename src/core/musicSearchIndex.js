@@ -11,6 +11,7 @@ const {
   scoreTrack,
   selectConfidentMatch
 } = require('./searchText');
+const { NOOP_TRACE } = require('../services/perfService');
 
 const CANDIDATE_LIMIT = 100;
 
@@ -195,7 +196,11 @@ class MusicSearchIndex {
       .slice(0, CANDIDATE_LIMIT);
   }
 
-  async search(query, tracks, { limit = 5, threshold = 0.8, minimumMargin = 0.045 } = {}) {
+  async search(
+    query,
+    tracks,
+    { limit = 5, threshold = 0.8, minimumMargin = 0.045, trace = NOOP_TRACE } = {}
+  ) {
     const phrase = normalizeText(String(query || '').slice(0, 512));
     const queryTokens = [...new Set(tokenize(phrase))];
     if (!queryTokens.length || queryTokens.length > 32)
@@ -208,10 +213,18 @@ class MusicSearchIndex {
         margin: 0
       };
     const { tokenRatio: ratio } = await fuzzyScorers();
-    this.synchronize(tracks);
+    trace.measure('index_sync', () => this.synchronize(tracks), (result) => result, {
+      phase: 'before-search'
+    });
     const byKey = new Map(tracks.map((track) => [trackKey(track), track]));
     const byId = new Map([...this.documents.values()].map((row) => [row.id, row]));
-    const candidates = this.retrieve(queryTokens, ratio)
+    const hits = trace.measure(
+      'lexical_retrieve',
+      () => this.retrieve(queryTokens, ratio),
+      (found) => ({ candidates: found.length })
+    );
+    const endRank = trace.start('lexical_rank');
+    const candidates = hits
       .map((hit) => {
         const row = byId.get(hit.rowid);
         return {
@@ -229,6 +242,7 @@ class MusicSearchIndex {
           a.key.localeCompare(b.key, 'en')
       );
     const confidence = selectConfidentMatch(candidates, { threshold, minimumMargin });
+    endRank();
     return {
       ...confidence,
       candidates: candidates.slice(0, Math.max(0, limit)),

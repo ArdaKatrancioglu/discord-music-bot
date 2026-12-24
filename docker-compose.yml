@@ -16,6 +16,7 @@ services:
       BGUTIL_BASE_URL: 'http://bgutil-pot:4416'
       USE_COOKIES: '${USE_COOKIES:-false}'
       USE_ARIA2C_FOR_VIDEO_FALLBACK: 'false'
+      PERF_LOGGING: '${PERF_LOGGING:-false}'
       BOT_DATA_DIR: '/app/data'
     env_file:
       - .env

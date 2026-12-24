@@ -29,6 +29,7 @@ const {
   recordPlayOutcome,
   recordPlayRequest
 } = require('./analyticsService');
+const { attachTrace, createTrace } = require('./perfService');
 
 const repeatedQueries = new RepeatedQueryTracker();
 const { indexPath } = require('../core/musicIndex');
@@ -39,9 +40,23 @@ const musicResolver = new YouTubeMusicResolver({
   cachePath: libraryDataFile(indexPath, 'youtube-music-cache.json')
 });
 
-async function handlePlayRequest(client, message, query) {
+async function handlePlayRequest(client, message, query, { receivedAt } = {}) {
+  const trace = createTrace({ receivedAt });
+  trace.event('request_received', {
+    origin: receivedAt === undefined ? 'autoplay' : 'command'
+  });
+  try {
+    return await processPlayRequest(client, message, query, trace);
+  } catch (error) {
+    trace.abort('unhandled-error');
+    throw error;
+  }
+}
+
+async function processPlayRequest(client, message, query, trace) {
   const requestStartedAt = performance.now();
   const queryIsUrl = /^(https?:\/\/|www\.)/i.test(query);
+  const endValidation = trace.start('request_validation', { type: queryIsUrl ? 'url' : 'search' });
   let playOutcomeRecorded = false;
   const finishPlayRequest = ({ outcome, source, reason }) => {
     if (playOutcomeRecorded) return;
@@ -52,6 +67,10 @@ async function handlePlayRequest(client, message, query) {
       reason,
       durationMs: performance.now() - requestStartedAt
     });
+    // A successful request is only queued here; its trace ends when the player starts.
+    if (outcome === 'success') return;
+    endValidation(outcome === 'failure' ? { status: 'failed', reason } : {});
+    trace.finish(outcome, { source, reason });
   };
   recordPlayRequest({ type: queryIsUrl ? 'url' : 'search' });
   const requester = {
@@ -60,8 +79,9 @@ async function handlePlayRequest(client, message, query) {
   };
   let statusMessage;
   async function respond(content) {
-    if (statusMessage?.edit) return statusMessage.edit({ content });
-    return message.reply(content);
+    return trace.measure('discord_status', () =>
+      statusMessage?.edit ? statusMessage.edit({ content }) : message.reply(content)
+    );
   }
   async function finishStatus(startedImmediately, track) {
     if (startedImmediately) {
@@ -109,7 +129,10 @@ async function handlePlayRequest(client, message, query) {
     return message.reply('This server isn’t available.');
   }
 
-  const session = ensureSession(targetGuildId, targetChannelId, guild.voiceAdapterCreator);
+  endValidation();
+  const session = trace.measure('session_init', () =>
+    ensureSession(targetGuildId, targetChannelId, guild.voiceAdapterCreator, trace)
+  );
   session.lastChannel = message.channel;
   session.autoplayClient = client;
   session.autoplayMessage = message;
@@ -119,9 +142,16 @@ async function handlePlayRequest(client, message, query) {
     : repeatedQueries.begin(message.author.id, query);
 
   async function useCachedTrack(cached, { meta = null, matchSource = 'exact' } = {}) {
+    trace.setCacheHit(true);
+    trace.setTrack(cached);
+    if (!meta) trace.skip(['external_search', 'metadata'], 'cache-hit');
+    trace.skip(['audio_ready', 'music_enrichment'], 'cache-hit');
+    trace.skip('index_sync', 'cache-hit', { phase: 'new-track' });
     if (!cached.duration && meta?.duration) {
       cached.duration = meta.duration;
-      addTrackToCache(cached);
+      trace.measure('library_persist', () => addTrackToCache(cached));
+    } else {
+      trace.skip('library_persist', 'cache-hit');
     }
     const track = {
       ...cached,
@@ -133,6 +163,7 @@ async function handlePlayRequest(client, message, query) {
       thumbnail: meta?.thumbnail || cached.thumbnail || null,
       requester
     };
+    attachTrace(track, trace);
     const result = queueTrackIntoSession(session, targetGuildId, track);
     recordCacheHit({ source: matchSource });
     finishPlayRequest({ outcome: 'success', source: 'cache' });
@@ -144,8 +175,14 @@ async function handlePlayRequest(client, message, query) {
   // YouTube URLs carry the stable cache key. Avoid yt-dlp entirely on an ID hit.
   const urlVideoId = queryIsUrl ? extractYouTubeVideoId(query) : null;
   if (urlVideoId) {
-    const cachedById = getTrackFromCache({ id: urlVideoId });
+    const cachedById = trace.measure(
+      'cache_lookup',
+      () => getTrackFromCache({ id: urlVideoId }),
+      (found) => ({ cache: found ? 'hit' : 'miss' }),
+      { lookup: 'youtube-id' }
+    );
     if (cachedById) {
+      trace.skip('lexical_search', 'cache-hit');
       await useCachedTrack(cachedById, { matchSource: 'youtube-id' });
       return;
     }
@@ -153,7 +190,11 @@ async function handlePlayRequest(client, message, query) {
 
   if (/youtube\.com|youtu\.be/.test(query)) {
     try {
-      const isPlaylist = await detectIfPlaylist(query);
+      const isPlaylist = await trace.measure(
+        'playlist_check',
+        () => detectIfPlaylist(query),
+        (found) => ({ playlist: found })
+      );
       if (isPlaylist) {
         finishPlayRequest({ outcome: 'delegated', source: 'youtube-playlist' });
         return handlePlaylist(client, message, query);
@@ -166,7 +207,15 @@ async function handlePlayRequest(client, message, query) {
   // Retrieve and rerank local title/artist matches before searching YouTube.
   if (!queryIsUrl && !repeatState.shouldTryYouTubeAlternative) {
     try {
-      const cacheSearch = await searchCachedMusic(query, listAllCachedTracksUnique());
+      const cacheSearch = await trace.measure(
+        'lexical_search',
+        () => searchCachedMusic(query, listAllCachedTracksUnique(), trace),
+        (result) => ({
+          cache: result.track ? 'hit' : 'miss',
+          source: result.source,
+          score: Number.isFinite(result.score) ? result.score.toFixed(3) : null
+        })
+      );
       if (cacheSearch.track) {
         await useCachedTrack(cacheSearch.track, { matchSource: cacheSearch.source });
         return;
@@ -175,14 +224,23 @@ async function handlePlayRequest(client, message, query) {
       // An unavailable local search index must not break normal YouTube search.
       console.warn('[Lexical Search] Falling back to YouTube:', error.message);
     }
+  } else {
+    trace.skip('lexical_search', queryIsUrl ? 'url-request' : 'repeated-query');
   }
 
-  statusMessage = await message.reply('Finding the track…');
+  trace.setCacheHit(false);
+  statusMessage = await trace.measure('discord_status', () => message.reply('Finding the track…'));
 
   const t0 = performance.now();
   const input = queryIsUrl
     ? query
     : `${repeatState.shouldTryYouTubeAlternative ? 'ytsearch10' : 'ytsearch1'}:${query}`;
+
+  // yt-dlp searches and extracts metadata in one process, so the two cannot be timed separately.
+  if (queryIsUrl) trace.skip('external_search', 'url-request');
+  else trace.event('external_search', { included_in: 'metadata' });
+  const endMetadata = trace.start('metadata', { includes_search: !queryIsUrl });
+  let metadataAttempts = 0;
 
   let meta;
   let metadataResult;
@@ -196,15 +254,27 @@ async function handlePlayRequest(client, message, query) {
           durationMs: attempt.durationMs,
           classification: attempt.classification
         });
+        trace.record('metadata_attempt', attempt.durationMs, {
+          status: attempt.success ? 'ok' : 'failed',
+          attempt: ++metadataAttempts,
+          with_cookies: attempt.useCookies,
+          error: attempt.classification
+        });
       }
     });
     meta = metadataResult.metadata;
+    endMetadata({ attempts: metadataAttempts });
     recordMetadataPipeline({
       success: true,
       durationMs: performance.now() - t0,
       usedCookieFallback: metadataResult.usedCookieFallback
     });
   } catch (e) {
+    endMetadata({
+      status: 'failed',
+      attempts: metadataAttempts,
+      error: classifyMetadataError(e)
+    });
     recordMetadataPipeline({
       success: false,
       durationMs: performance.now() - t0,
@@ -222,7 +292,13 @@ async function handlePlayRequest(client, message, query) {
   const titleSan = sanitizeTitle(title);
   const filenameTemplate = `${id}_${titleSan}.%(ext)s`;
 
-  const cached = getTrackFromCache({ id, titleSan });
+  trace.setTrack({ id, titleSan });
+  const cached = trace.measure(
+    'cache_lookup',
+    () => getTrackFromCache({ id, titleSan }),
+    (found) => ({ cache: found ? 'hit' : 'miss' }),
+    { lookup: 'after-metadata' }
+  );
   if (cached) {
     await useCachedTrack(cached, { meta });
     return;
@@ -231,6 +307,8 @@ async function handlePlayRequest(client, message, query) {
   await respond('Preparing the track…');
   const dlStart = performance.now();
   const generationAtStart = session.downloadGeneration || 0;
+  const endAudioReady = trace.start('audio_ready');
+  let downloadAttempts = 0;
 
   try {
     const result = await downloadTrack({
@@ -252,8 +330,17 @@ async function handlePlayRequest(client, message, query) {
           bytes: attempt.bytes,
           classification: attempt.classification
         });
+        trace.record('download_attempt', attempt.durationMs, {
+          status: attempt.success ? 'ok' : 'failed',
+          attempt: ++downloadAttempts,
+          strategy: attempt.strategyKey,
+          with_cookies: attempt.useCookies,
+          bytes: attempt.bytes,
+          error: attempt.classification
+        });
       }
     });
+    endAudioReady({ attempts: downloadAttempts });
 
     recordDownloadPipeline({
       success: true,
@@ -279,10 +366,15 @@ async function handlePlayRequest(client, message, query) {
       displayTitle: meta.realTitle || title,
       thumbnail: meta.thumbnail || null
     });
-    libraryTrack = applyMusicMetadata(libraryTrack, await musicResolver.resolve(libraryTrack));
-    addTrackToCache(libraryTrack);
+    libraryTrack = applyMusicMetadata(
+      libraryTrack,
+      await musicResolver.resolve(libraryTrack, { trace })
+    );
+    trace.measure('library_persist', () => addTrackToCache(libraryTrack));
     try {
-      await indexCachedTrack(libraryTrack);
+      await trace.measure('index_sync', () => indexCachedTrack(libraryTrack), null, {
+        phase: 'new-track'
+      });
     } catch (error) {
       console.warn(
         '[Lexical Search] New track will be retried by index synchronization:',
@@ -305,12 +397,19 @@ async function handlePlayRequest(client, message, query) {
       return;
     }
 
+    attachTrace(track, trace);
     const queueResult = queueTrackIntoSession(session, targetGuildId, track);
     finishPlayRequest({ outcome: 'success', source: 'download' });
     if (!queryIsUrl) repeatedQueries.markServed(message.author.id, query, track);
 
     await finishStatus(queueResult.startedImmediately, track);
   } catch (e) {
+    // Has no effect when the download succeeded and a later step failed.
+    endAudioReady({
+      status: 'failed',
+      attempts: downloadAttempts,
+      error: e.classification || 'unknown'
+    });
     recordDownloadPipeline({
       success: false,
       durationMs: performance.now() - dlStart,

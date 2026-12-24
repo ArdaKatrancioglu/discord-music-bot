@@ -7,6 +7,7 @@ const LYRICS_SEARCH_VERSION = 2;
 const { getTrackFromCache, updateTrackLyrics, indexPath } = require('../core/musicIndex');
 const { readLyrics } = require('../core/lyricsStore');
 const { parseLrc } = require('../core/ttml');
+const { NOOP_TRACE, describeError } = require('./perfService');
 
 const lyricsCache = new Map();
 // Detailed lyrics diagnostics stay disabled during normal operation.
@@ -35,7 +36,7 @@ function waitFor(milliseconds, signal) {
   });
 }
 
-async function scheduleLrclibRequest(request, signal) {
+async function scheduleLrclibRequest(request, signal, endWait) {
   const previousRequest = lrclibRequestQueue.catch(() => {});
   let releaseQueue;
   lrclibRequestQueue = new Promise((resolve) => {
@@ -48,8 +49,11 @@ async function scheduleLrclibRequest(request, signal) {
     const rateLimitGap = rateLimitUntil - Date.now();
     await waitFor(Math.max(0, normalGap, rateLimitGap), signal);
     lastRequestStartedAt = Date.now();
+    endWait({ rate_limit_gap_ms: Math.max(0, normalGap, rateLimitGap) });
     return await request();
   } finally {
+    // Only still open when the wait itself was aborted.
+    endWait({ status: 'cancelled' });
     releaseQueue();
   }
 }
@@ -257,7 +261,8 @@ function writePersistentLyrics(libraryTrack, result) {
   if (libraryTrack?.id && result) updateTrackLyrics(libraryTrack.id, result);
 }
 
-async function fetchSyncedLyrics(track, signal) {
+async function fetchSyncedLyrics(track, signal, trace = NOOP_TRACE) {
+  const endCacheLookup = trace.start('lyrics_cache_lookup');
   const persistent = readPersistentLyrics(track);
   const identity = parseTrackIdentity(persistent.libraryTrack || track);
   const key = `${track?.id || ''}|${cacheKey(identity)}`;
@@ -273,13 +278,25 @@ async function fetchSyncedLyrics(track, signal) {
     cacheKey: key
   });
 
-  if (persistent.hit) return persistent.lines;
+  if (persistent.hit) {
+    endCacheLookup({ cache: 'hit', source: 'library' });
+    return persistent.lines;
+  }
   const cached = lyricsCache.get(key);
   // Missing/corrupt local files must refetch even after an earlier successful lookup.
-  if (!persistent.libraryTrack && cached && Date.now() - cached.at < 60000) return cached.lines;
-  if (cached && !cached.lines && Date.now() - cached.at < 15000) return null;
+  if (!persistent.libraryTrack && cached && Date.now() - cached.at < 60000) {
+    endCacheLookup({ cache: 'hit', source: 'memory' });
+    return cached.lines;
+  }
+  if (cached && !cached.lines && Date.now() - cached.at < 15000) {
+    endCacheLookup({ cache: 'hit', source: 'memory-negative' });
+    return null;
+  }
+  endCacheLookup({ cache: 'miss' });
 
+  let searchCount = 0;
   const search = async (searchIdentity, label) => {
+    const details = { attempt: ++searchCount, search: label };
     const url = new URL(LRCLIB_SEARCH_URL);
     if (searchIdentity.query) {
       url.searchParams.set('q', searchIdentity.query);
@@ -291,7 +308,9 @@ async function fetchSyncedLyrics(track, signal) {
 
     debugLog(`[Lyrics] Queued LRCLIB request (${label}):`, url.toString());
     let requestElapsedMs = null;
-    const response = await scheduleLrclibRequest(async () => {
+    let endRequest = () => {};
+    const performRequest = async () => {
+      endRequest = trace.start('lyrics_api', details);
       debugLog(`[Lyrics] Requesting LRCLIB (${label}):`, url.toString());
       const requestStartedAt = Date.now();
       const timeoutSignal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
@@ -309,10 +328,23 @@ async function fetchSyncedLyrics(track, signal) {
       );
       rememberRateLimit(result);
       return result;
-    }, signal);
+    };
 
-    if (!response.ok) throw new Error(`LRCLIB returned HTTP ${response.status}`);
-    const responseBody = await response.json();
+    let response;
+    let responseBody;
+    try {
+      response = await scheduleLrclibRequest(
+        performRequest,
+        signal,
+        trace.start('lyrics_queue_wait', details)
+      );
+      if (!response.ok) throw new Error(`LRCLIB returned HTTP ${response.status}`);
+      responseBody = await response.json();
+      endRequest({ http: response.status });
+    } catch (error) {
+      endRequest({ ...describeError(error), http: response?.status });
+      throw error;
+    }
     const candidates = [];
     if (Array.isArray(responseBody)) {
       for (const candidate of responseBody.slice(0, 10)) {
@@ -409,7 +441,9 @@ async function fetchSyncedLyrics(track, signal) {
 
   const result = lines.length ? lines : null;
   lyricsCache.set(key, { lines: result, at: Date.now() });
-  writePersistentLyrics(persistent.libraryTrack, match);
+  if (match) {
+    trace.measure('lyrics_persist', () => writePersistentLyrics(persistent.libraryTrack, match));
+  }
   debugLog(`[Lyrics] Cached search result: ${result ? `${result.length} line(s)` : 'not found'}.`);
   return result;
 }
@@ -497,11 +531,21 @@ function wakeLyricsWorker(session) {
   session?.lyricsWake?.();
 }
 
-async function runLyricsWorker(session, track, playbackGeneration, lyricsGeneration, signal) {
+async function runLyricsWorker(
+  session,
+  track,
+  playbackGeneration,
+  lyricsGeneration,
+  signal,
+  trace = NOOP_TRACE
+) {
   let lines;
+  const endLyrics = trace.start('lyrics');
   try {
-    lines = await fetchSyncedLyrics(track, signal);
+    lines = await fetchSyncedLyrics(track, signal, trace);
+    endLyrics({ status: signal.aborted ? 'cancelled' : 'ok', synced: Boolean(lines) });
   } catch (error) {
+    endLyrics(signal.aborted ? { status: 'cancelled' } : describeError(error));
     if (signal.aborted) {
       debugLog(`[Lyrics] LRCLIB request/worker aborted for ${trackLabel(track)}.`);
       return;
@@ -603,7 +647,7 @@ async function runLyricsWorker(session, track, playbackGeneration, lyricsGenerat
   }
 }
 
-function startLyricsWorker(session) {
+function startLyricsWorker(session, trace) {
   if (!session?.lyricsEnabled || !session.currentTrack) return;
   stopLyricsWorker(session);
 
@@ -627,7 +671,8 @@ function startLyricsWorker(session) {
     track,
     playbackGeneration,
     lyricsGeneration,
-    controller.signal
+    controller.signal,
+    trace
   ).finally(() => {
     if (session.lyricsGeneration === lyricsGeneration) session.lyricsTask = null;
   });

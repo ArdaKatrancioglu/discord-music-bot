@@ -7,8 +7,8 @@ function getIndex() {
   return index;
 }
 
-async function searchCachedMusic(query, tracks) {
-  const result = await getIndex().search(query, tracks);
+async function searchCachedMusic(query, tracks, trace) {
+  const result = await getIndex().search(query, tracks, { trace });
   return {
     track: result.match,
     source: result.match ? (result.candidates[0]?.exactPhrase ? 'keyword' : 'lexical') : null,

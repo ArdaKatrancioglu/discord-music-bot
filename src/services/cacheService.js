@@ -3,18 +3,25 @@ const { ensureSession, playNext, clearIdleDisconnectTimer } = require('../core/s
 const { shuffle } = require('../utils/titleUtils');
 const { getBoundVoiceTarget, setBoundVoiceTarget } = require('./messageContextService');
 const { recordPlaybackEnd } = require('./analyticsService');
+const { cancelQueuedTraces, traceFor } = require('./perfService');
 
 function queueTrackIntoSession(session, guildId, track) {
+  const trace = traceFor(track);
+  const endQueueInsert = trace.start('queue_insert');
   clearIdleDisconnectTimer(session);
 
   if (!session.currentTrack || session.isPaused) {
     if (session.currentTrack && session.isPaused) recordPlaybackEnd(session, 'stopped');
     session.queue.unshift(track);
     session.isPaused = false;
+    endQueueInsert({ playback: 'immediate' });
+    trace.markQueued(true);
     playNext(guildId);
     return { startedImmediately: true };
   } else {
     session.queue.push(track);
+    endQueueInsert({ playback: 'queued', position: session.queue.length });
+    trace.markQueued(false);
     return { startedImmediately: false };
   }
 }
@@ -33,6 +40,7 @@ async function startCachePlayback(session, guildId) {
   require('./autoplaySchedulerService').clearAutoplayTimer(session);
   session.cachePool = all.map((track) => ({ ...track, source: 'cache' }));
   session.repeatCache = true;
+  cancelQueuedTraces(session.queue, 'queue-replaced');
   session.queue = shuffle([...session.cachePool]);
   await playNext(guildId);
   return { startedImmediately: true, reason: null, trackCount: all.length };
@@ -87,6 +95,7 @@ async function handleCacheCommand(client, message, content) {
     require('./autoplaySchedulerService').clearAutoplayTimer(session);
     session.cachePool = all.map((track) => ({ ...track, source: 'cache' }));
     session.repeatCache = true;
+    cancelQueuedTraces(session.queue, 'queue-replaced');
     session.queue = shuffle([...session.cachePool]);
     return message.reply('Shuffling the library.');
   }

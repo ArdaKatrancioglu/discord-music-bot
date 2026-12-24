@@ -13,7 +13,7 @@ async function handleMessage(client, message) {
     if (!route) return;
 
     finishMeasurement = latencyMonitor.measureCommand(message, ['reply'], startedAt);
-    await route.handler.execute({ client, message, content });
+    await route.handler.execute({ client, message, content, receivedAt: startedAt });
   } catch (err) {
     console.error('[messageCreate] Handler error:', err);
     try {
