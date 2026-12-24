@@ -49,7 +49,9 @@ test('new download immediately persists normalized metadata and queues the origi
     (async () => {
       await handlePlayRequest(client, message, 'https://youtube.com/watch?v=bpOSxM0rNPM');
       assert.deepEqual(replies, ['Finding the track…']);
-      assert.deepEqual(edits, ['Preparing the track…', 'Added to queue · Artist – Song']);
+      // Enrichment finishes after queueing and then corrects the queue message.
+      for (let i = 0; i < 100 && !edits.includes('Added to queue · Artist – Song'); i++) await new Promise((resolve) => setTimeout(resolve, 5));
+      assert.equal(edits.at(-1), 'Added to queue · Artist – Song');
       replies.length = 0;
       edits.length = 0;
       await handlePlayRequest(client, message, 'https://youtube.com/watch?v=bpOSxM0rNPM');

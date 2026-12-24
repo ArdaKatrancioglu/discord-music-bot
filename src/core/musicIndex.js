@@ -4,6 +4,7 @@ const { parseCachedMp3Filename } = require('../utils/titleUtils');
 const { atomicWrite } = require('./atomicFile');
 const { migrateLocalLibrary, normalizeTrack, readLibrary } = require('./libraryMigration');
 const { readLyrics, writeLyrics } = require('./lyricsStore');
+const { applyMusicMetadata } = require('./youtubeMusicMetadata');
 const { resolveIndexPath, libraryMusicDirectory, MEDIA_FILE_PATTERN } = require('./libraryPaths');
 
 const indexPath = resolveIndexPath();
@@ -72,6 +73,12 @@ function getTrackFromCache({ id, titleSan }) {
   return titleSan ? index.tracks.find((track) => track.titleSan === titleSan) || null : null;
 }
 
+// A library track is the requested recording, or another recording of the same verified song.
+function findTrackByVideoId(id) {
+  if (!id) return null;
+  return getTrackFromCache({ id }) || index.tracks.find((track) => track.musicId === id) || null;
+}
+
 function addTrackToCache(track) {
   const next = readLibrary(indexPath);
   const position = next.tracks.findIndex(
@@ -86,6 +93,20 @@ function addTrackToCache(track) {
   else next.tracks.push(merged);
   saveIndex(next);
   return merged;
+}
+
+// Returns the updated track, or null when it is not in the library.
+function updateTrackMetadata(trackId, metadata, { overwrite = false } = {}) {
+  const next = readLibrary(indexPath);
+  const position = next.tracks.findIndex((item) => trackId && item.id === trackId);
+  if (position < 0) return null;
+  const current = next.tracks[position];
+  const updated = applyMusicMetadata(current, metadata, { overwrite });
+  if (updated !== current) {
+    next.tracks[position] = updated;
+    saveIndex(next);
+  }
+  return updated;
 }
 
 function updateTrackLyrics(trackId, lyrics) {
@@ -136,7 +157,9 @@ module.exports = {
   indexPath,
   musicDir,
   getTrackFromCache,
+  findTrackByVideoId,
   addTrackToCache,
+  updateTrackMetadata,
   updateTrackLyrics,
   updateTrackLyricsOffset,
   listAllCachedTracksUnique

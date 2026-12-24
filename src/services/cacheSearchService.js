@@ -1,5 +1,5 @@
 const { MusicSearchIndex } = require('../core/musicSearchIndex');
-const { tokenize } = require('../core/searchText');
+const { tokenize, fuzzyScorers } = require('../core/searchText');
 
 let index;
 function getIndex() {
@@ -17,6 +17,8 @@ async function searchCachedMusic(query, tracks, trace) {
 }
 
 async function initializeCachedSearch(tracks) {
+  // Load the ranking library now instead of during the first search.
+  fuzzyScorers().catch(() => {});
   return getIndex().synchronize(tracks);
 }
 

@@ -6,6 +6,8 @@ const {
   StreamType
 } = require('@discordjs/voice');
 
+const fs = require('fs');
+const { isOpusWebm } = require('./audioFile');
 const { shuffle } = require('../utils/titleUtils');
 const {
   clearAutoplayTimer,
@@ -318,10 +320,13 @@ async function playNext(guildId) {
 
   const isWebm = track.filePath.endsWith('.webm');
 
+  // Given a path, the voice library always transcodes with FFmpeg. A stream lets it pass Opus
+  // through untouched.
   const resource = measureAudioResource(trace, () =>
-    createAudioResource(track.filePath, {
-      inputType: isWebm ? StreamType.WebmOpus : StreamType.Arbitrary
-    })
+    createAudioResource(
+      isOpusWebm(track.filePath) ? fs.createReadStream(track.filePath) : track.filePath,
+      { inputType: isWebm ? StreamType.WebmOpus : StreamType.Arbitrary }
+    )
   );
   const generation = session.playbackGeneration;
   watchPlayback(trace, {
@@ -335,7 +340,7 @@ async function playNext(guildId) {
 
   const { startPlayerUi } = require('../services/playerUiService');
   startPlayerUi(session, channel).catch(() => {});
-  if (session.lyricsEnabled) startLyricsWorker(session, trace);
+  if (session.lyricsEnabled) startLyricsWorker(session, trace.background());
   else trace.skip('lyrics', 'disabled');
 }
 

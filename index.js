@@ -12,6 +12,7 @@ const {
 const { destroyAllConnections, disconnectIfChannelEmpty } = require('./src/core/sessionManager');
 const { listAllCachedTracksUnique } = require('./src/core/musicIndex');
 const { initializeCachedSearch, closeCachedSearch } = require('./src/services/cacheSearchService');
+const { musicResolver } = require('./src/services/musicCatalogService');
 const { latencyMonitor } = require('./src/services/latencyService');
 const { exec } = require('child_process');
 
@@ -117,5 +118,7 @@ process.on('SIGTERM', () => {
   initializeCachedSearch(listAllCachedTracksUnique()).catch((error) => {
     console.warn('[Lexical Search] Startup indexing failed:', error.message);
   });
+  // Prepare the search client before the first request needs it; failures are retried then.
+  musicResolver.getClient().catch(() => {});
   client.login(TOKEN);
 })();

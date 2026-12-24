@@ -542,6 +542,15 @@ async function runLyricsWorker(
   let lines;
   const endLyrics = trace.start('lyrics');
   try {
+    // Loaded lazily: track completion depends on modules that load this one.
+    const identity = require('./trackCompletionService').pendingTrackIdentity(track.id);
+    if (identity) {
+      await trace.measure('lyrics_identity_wait', () => identity);
+      if (!isWorkerCurrent(session, track, playbackGeneration, lyricsGeneration)) {
+        endLyrics({ status: 'cancelled' });
+        return;
+      }
+    }
     lines = await fetchSyncedLyrics(track, signal, trace);
     endLyrics({ status: signal.aborted ? 'cancelled' : 'ok', synced: Boolean(lines) });
   } catch (error) {

@@ -1,186 +1,40 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
-const { EventEmitter } = require('node:events');
-
-// Run the real play pipeline with only Discord voice, yt-dlp and the network replaced.
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const override = (id, exports) => {
-  const original = require(id);
-  require.cache[require.resolve(id)].exports = { ...original, ...exports(original) };
-};
-
-class FakeMachine extends EventEmitter {
-  constructor(status) {
-    super();
-    this.state = { status };
-  }
-  move(state) {
-    const old = this.state;
-    this.state = state;
-    this.emit('stateChange', old, state);
-    if (old.status !== state.status) this.emit(state.status);
-  }
-}
-
-override('@discordjs/voice', () => ({
-  joinVoiceChannel(joinConfig) {
-    const connection = new FakeMachine('signalling');
-    connection.joinConfig = joinConfig;
-    connection.subscribe = () => {};
-    connection.destroy = () => connection.move({ status: 'destroyed' });
-    setTimeout(() => connection.move({ status: 'ready' }), 5);
-    return connection;
-  },
-  createAudioPlayer() {
-    const player = new FakeMachine('idle');
-    player.play = (resource) => {
-      player.move({ status: 'buffering', resource });
-      setTimeout(() => {
-        if (player.state.resource === resource) player.move({ status: 'playing', resource });
-      }, 15);
-    };
-    player.stop = () => player.move({ status: 'idle' });
-    return player;
-  },
-  createAudioResource: () => ({})
-}));
-
-const videos = {
-  'first song': 'aaaaaaaaaaa',
-  'second song': 'bbbbbbbbbbb',
-  'third song': 'ccccccccccc',
-  'cancelled song': 'ddddddddddd',
-  'silent song': 'eeeeeeeeeee',
-  'undownloadable song': 'fffffffffff'
-};
-override('../src/core/youtubeMetadata', (original) => ({
-  fetchMetadataWithFallback: (input, options) =>
-    original.fetchMetadataWithFallback(input, {
-      ...options,
-      cookiesAvailable: true,
-      async fetcher(_input, { useCookies }) {
-        await sleep(20);
-        const query = input.replace(/^ytsearch\d+:/, '');
-        if (!videos[query] || (query === 'first song' && !useCookies)) {
-          throw new Error('HTTP Error 403: https://media.example/?signature=private');
-        }
-        return {
-          id: query,
-          title: videos[query],
-          realTitle: query,
-          url: `https://www.youtube.com/watch?v=${videos[query]}`,
-          duration: 180
-        };
-      }
-    })
-}));
-const { musicDir } = require('../src/core/musicIndex');
-override('../src/services/downloadService', () => ({
-  async downloadTrack({ id, onAttempt }) {
-    await sleep(20);
-    const failed = {
-      useCookies: false,
-      strategyKey: 'preferredAudio',
-      success: false,
-      durationMs: 20,
-      classification: 'access-denied'
-    };
-    await onAttempt(failed);
-    if (id === videos['undownloadable song']) {
-      throw { code: 1, classification: 'access-denied', attemptHistory: [failed] };
-    }
-    const attempt = { ...failed, strategyKey: 'anyAudio', success: true, bytes: 5 };
-    delete attempt.classification;
-    await onAttempt(attempt);
-    const filePath = path.join(musicDir, `${id}_song.webm`);
-    fs.writeFileSync(filePath, 'audio');
-    return { filePath, attemptHistory: [failed, attempt] };
-  }
-}));
-override('../src/core/youtubeMusicMetadata', ({ YouTubeMusicResolver }) => ({
-  YouTubeMusicResolver: class extends YouTubeMusicResolver {
-    constructor(options) {
-      let clients = 0;
-      super({
-        ...options,
-        minGapMs: 10,
-        async createClient() {
-          if (++clients === 1) throw new Error('offline');
-          return { getInfo: async () => ({ getUpNext: async () => ({ contents: [] }) }) };
-        }
-      });
-    }
-  }
-}));
-require('../src/services/playerUiService').startPlayerUi = async () => {};
-require('../src/services/playerUiService').requestPlayerUpdate = async () => {};
-global.fetch = async () => ({ ok: true, status: 200, json: async () => [] });
-
-const { handlePlayRequest } = require('../src/services/playService');
-const { handleMessage } = require('../src/commands/commandHandler');
-const { sessions, clearIdleDisconnectTimer } = require('../src/core/sessionManager');
-const { stopSession } = require('../src/services/sessionControlService');
-
-const guilds = ['g1', 'g2', 'g3', 'g4', 'g5', 'g6', 'g7'];
-const client = {
-  guilds: { cache: new Map(guilds.map((id) => [id, { voiceAdapterCreator: {} }])) }
-};
-function createMessage(guildId, content) {
-  const replies = [];
-  const record = (text) => {
-    replies.push(text);
-    return { edit: async (payload) => record(payload.content), delete: async () => {} };
-  };
-  return {
-    replies,
-    content,
-    guild: { id: guildId },
-    channel: { send: async () => {} },
-    author: { id: `user-${guildId}`, username: 'User' },
-    member: { voice: { channel: { id: `voice-${guildId}`, guild: { id: guildId } } } },
-    reply: async (text) => record(text)
-  };
-}
-
-async function capture(run) {
-  const { log, warn, error } = console;
-  const lines = [];
-  console.log = (line) => lines.push(String(line));
-  console.warn = console.error = () => {};
-  try {
-    const result = await run(lines);
-    return { lines: lines.filter((line) => line.startsWith('[PERF]')), result };
-  } finally {
-    Object.assign(console, { log, warn, error });
-  }
-}
-async function until(condition) {
-  for (let i = 0; i < 200 && !condition(); i++) await sleep(10);
-  assert.ok(condition(), 'timed out');
-}
-const stageOf = (line) => line.split(/\s+/)[1];
-const find = (lines, stage) => lines.filter((line) => stageOf(line) === stage);
-const number = (line, pattern) => Number(line.match(pattern)[1]);
-const byRequest = (lines) => Object.groupBy(lines, (line) => line.match(/req-\w+/)[0]);
+const {
+  capture,
+  client,
+  control,
+  createMessage,
+  find,
+  handleMessage,
+  handlePlayRequest,
+  number,
+  byRequest,
+  sessions,
+  shutDown,
+  sleep,
+  stageOf,
+  stopSession,
+  until,
+  videos
+} = require('./support/playHarness');
 
 test.beforeEach(() => {
   process.env.PERF_LOGGING = 'true';
 });
 test.after(async () => {
   delete process.env.PERF_LOGGING;
-  for (const session of sessions.values()) stopSession(session);
-  await sleep(20);
-  // Pending two-minute disconnect timers would keep the test process alive.
-  for (const session of sessions.values()) clearIdleDisconnectTimer(session);
+  await shutDown();
 });
 
 test('cache miss: every stage, retry and fallback is attributed to the request', async () => {
+  // The catalog search and the first enrichment attempt both fail to connect.
+  control.failingClients = 2;
   const message = createMessage('g1', 'p first song');
   const { lines } = await capture(async (all) => {
     await handleMessage(client, message);
     await until(() => find(all, 'SUMMARY').length && find(all, 'lyrics').length);
+    await until(() => find(all, 'music_enrichment').length);
   });
   assert.equal(Object.keys(byRequest(lines)).length, 1);
   assert.match(lines[0], /request_received .*origin=command/);
@@ -207,6 +61,7 @@ test('cache miss: every stage, retry and fallback is attributed to the request',
     'ffmpeg_init',
     'audio_resource_create',
     'player_playing',
+    'first_audio',
     'lyrics_cache_lookup',
     'lyrics_queue_wait',
     'lyrics_api',
@@ -218,6 +73,7 @@ test('cache miss: every stage, retry and fallback is attributed to the request',
   const metadata = find(lines, 'metadata_attempt');
   assert.match(metadata[0], /status=failed attempt=1 with_cookies=false error=access-denied/);
   assert.match(metadata[1], /status=ok attempt=2 with_cookies=true/);
+  assert.match(find(lines, 'external_search')[0], /status=failed provider=youtube-music/);
   assert.match(find(lines, 'metadata')[0], /includes_search=true attempts=2/);
   assert.match(find(lines, 'download_attempt')[0], /status=failed .*error=access-denied/);
   assert.match(find(lines, 'download_attempt')[1], /status=ok .*strategy=anyAudio/);
@@ -341,7 +197,7 @@ test('disabled logging prints nothing and leaves playback and replies unchanged'
     await until(() => sessions.get('g7')?.player.state.status === 'playing');
   });
   assert.deepEqual(lines, []);
-  assert.deepEqual(message.replies, ['Finding the track…', 'Preparing the track…']);
+  assert.deepEqual(message.replies, ['Finding the track…', 'Preparing the track…', '(deleted)']);
   assert.equal(sessions.get('g7').currentTrack.id, videos['silent song']);
   assert.equal(sessions.get('g7').player.listenerCount('stateChange'), 0);
   assert.equal(sessions.get('g7').connection.listenerCount('stateChange'), 0);

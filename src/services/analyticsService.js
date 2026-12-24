@@ -136,8 +136,23 @@ function loadAnalytics() {
 
 let analytics = loadAnalytics();
 
+const SAVE_DELAY_MS = 250;
+let saveTimer = null;
+
+// Requests record many events in a row; write them together, outside the request.
 function saveAnalytics() {
-  if (!analyticsEnabled) return;
+  if (!analyticsEnabled || saveTimer) return;
+  saveTimer = setTimeout(writeAnalytics, SAVE_DELAY_MS);
+  saveTimer.unref();
+}
+
+process.on('exit', () => {
+  if (saveTimer) writeAnalytics();
+});
+
+function writeAnalytics() {
+  clearTimeout(saveTimer);
+  saveTimer = null;
   analytics.updatedAt = new Date().toISOString();
   const temporaryPath = `${analyticsPath}.${process.pid}.tmp`;
   try {

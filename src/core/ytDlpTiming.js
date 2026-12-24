@@ -7,7 +7,7 @@ const { errorMonitor } = require('events');
 const PHASES = [
   'process_startup', // spawn until extraction starts
   'remote_prepare', // web pages, player API, tokens and JS challenges
-  'format_resolution', // sorting and test downloads (--check-formats)
+  'format_resolution', // sorting and any test downloads
   'transfer_wait', // format chosen until the first media bytes
   'transfer',
   'post_processing'
@@ -23,6 +23,7 @@ const DOWNLOADER = /^\[debug\] Invoking (\w+) downloader on /;
 const PROGRESS = /^\[download\] +[\d.]+(?:%|[KMGT]?i?B) /;
 const TRANSFER_DONE =
   /^\[download\] +100% of +~? *([\d.]+[KMGT]?i?B) in ([\d:]+)(?: at +([\d.]+[KMGT]?i?B)\/s)?/;
+const SITE_DELAY = /^\[download\] Sleeping ([\d.]+) seconds as required by the site\.\.\.$/;
 const TRANSFER_RETRY = /^\[download\] Got error: .*Retrying/;
 const ALREADY_DOWNLOADED = /^\[download\] .*has already been downloaded$/;
 const POST_PROCESSOR = /^\[([A-Z]\w{1,30})\] /;
@@ -114,6 +115,11 @@ class YtDlpObserver {
     // Format tests print the same download progress, so ignore it until a format is chosen.
     if (this.phase < WAIT) return;
 
+    // YouTube makes clients wait before the media may be fetched.
+    if ((match = SITE_DELAY.exec(line))) {
+      this.startStep('site_required_delay', at, { announced_ms: Number(match[1]) * 1000 });
+      return;
+    }
     if (TRANSFER_RETRY.test(line)) this.retries++;
     else if (ALREADY_DOWNLOADED.test(line)) {
       this.skip('transfer_wait', 'already-downloaded');

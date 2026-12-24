@@ -315,6 +315,7 @@ async function downloadTrack({
   const plan = buildDownloadAttemptPlan();
   let lastError = null;
   let successfulAttempt = null;
+  let downloadedFile = null;
 
   for (let index = 0; index < plan.length; index++) {
     const { strategyKey, strategy, useCookies } = plan[index];
@@ -354,6 +355,7 @@ async function downloadTrack({
         (size) => ({ bytes: size }),
         { op: 'stat-output', ...details }
       );
+      downloadedFile = file;
       successfulAttempt = {
         strategyKey,
         strategy: strategy.name,
@@ -408,14 +410,7 @@ async function downloadTrack({
     }
   }
 
-  const file = trace.measure(
-    'filesystem',
-    () => findDownloadedFile({ id, titleSan }),
-    (found) => ({ found: Boolean(found) }),
-    { op: 'confirm-output', process: 'download' }
-  );
-
-  if (!file) {
+  if (!downloadedFile) {
     const diagnostic = attempts
       .map(
         (attempt, index) =>
@@ -432,7 +427,7 @@ async function downloadTrack({
     };
   }
 
-  const filepath = path.join(musicDir, file);
+  const filepath = path.join(musicDir, downloadedFile);
 
   return {
     filePath: filepath,

@@ -61,6 +61,7 @@ test('download output is split into observable stages without leaking output con
   const { lines, find } = replay('download', [
     ...prelude,
     [3401, 'stderr', `[debug] Invoking http downloader on "${SIGNED}"\n`],
+    [3402, 'stdout', '[download] Sleeping 0.45 seconds as required by the site...\n'],
     [3900, 'stdout', '[download] Destination: /m/a.webm\n[download]   0.0% of    3.45MiB at'],
     [3950, 'stdout', '  Unknown B/s ETA Unknown\n'],
     [4500, 'stdout', `[download] Got error: ${SIGNED}. Retrying (1/3)...\n`],
@@ -78,6 +79,7 @@ test('download output is split into observable stages without leaking output con
   expect('remote_request', / 1000\.0 ms .*provider=pot:bgutil:http step=Generating/, 2);
   expect('format_test', / 499\.0 ms .*format=251/);
   expect('format_resolution', / 500\.0 ms {2}elapsed=3400\.0ms .*format=251/);
+  expect('site_required_delay', / 548\.0 ms .*announced_ms=450/);
   expect('transfer_wait', / 550\.0 ms {2}elapsed=3950\.0ms .*downloader=http/);
   expect(
     'transfer',

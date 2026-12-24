@@ -15,11 +15,13 @@ class RepeatedQueryTracker {
     const queryKey = normalizeQuery(query);
     let state = this.byUser.get(userId);
     if (!state || state.queryKey !== queryKey) {
-      state = { queryKey, lastServedVideoId: null, excludedVideoIds: new Set() };
+      state = { queryKey, lastServedTrack: null, excludedVideoIds: new Set() };
       this.byUser.set(userId, state);
-    } else if (state.lastServedVideoId) {
-      state.excludedVideoIds.add(state.lastServedVideoId);
-      state.lastServedVideoId = null;
+    } else if (state.lastServedTrack) {
+      // Read the ids now: the music ID may have been added after playback started.
+      const { id, musicId } = state.lastServedTrack;
+      for (const videoId of [id, musicId]) if (videoId) state.excludedVideoIds.add(videoId);
+      state.lastServedTrack = null;
     }
 
     return {
@@ -31,7 +33,7 @@ class RepeatedQueryTracker {
   markServed(userId, query, track) {
     const state = this.byUser.get(userId);
     if (!state || state.queryKey !== normalizeQuery(query)) return;
-    state.lastServedVideoId = track?.id || null;
+    state.lastServedTrack = track || null;
   }
 }
 

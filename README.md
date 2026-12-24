@@ -206,6 +206,18 @@ project/
 - `!stats` includes in-memory latency metrics for the previous 180 seconds. Existing
   persistent request/playback analytics remain separate.
 
+### How a request reaches playback
+
+1. The local library is checked by video ID, YouTube Music ID, or title/artist search.
+2. Text searches use the YouTube Music catalog. A song is accepted only if it covers the query and
+   is not an unrequested live, cover or remix version; otherwise yt-dlp searches YouTube. If a
+   catalog recording cannot be downloaded, YouTube is tried as well.
+3. The track is queued as soon as its audio is available. Saving, indexing, album year and artwork
+   follow in the background, and the player panel updates when they arrive. Lyrics wait until the
+   title and artist are verified.
+
+Audio-only Opus WebM files are sent to Discord unchanged; other formats go through FFmpeg.
+
 ### Performance logging
 
 Set `PERF_LOGGING=true` in `.env` and recreate the container (`docker compose up -d`) to log
@@ -227,15 +239,16 @@ docker logs discord-music-bot 2>&1 | grep -E 'PERF.*status=(failed|cancelled)'
 - The first number is the stage's own duration; `elapsed` is the time since the command when it
   ended, so a stage started at `elapsed - duration`. Stages nest and overlap: do not add them up.
 - `status` is `ok`, `failed`, `cancelled` or `skipped`; lookups also report `cache=hit|miss`.
-- `metadata` includes the YouTube search for text requests because yt-dlp does both in one
-  process. `audio_ready` covers all download attempts. `discord_status` is time spent awaiting
-  Discord status messages.
+- `external_search` is the YouTube Music catalog search. `metadata` only runs for links and for
+  searches without a catalog match, and then includes the YouTube search. `audio_ready` covers all download attempts. `discord_status` is the
+  duration of status messages.
 - yt-dlp runs are broken down using the output they already print. Each line has
   `process=metadata|download` and `attempt=N`, and appears when that run ends or as it happens:
   - `process_spawn`, `process_first_output`, `process_startup` (launch until extraction starts)
   - `remote_prepare`, split into `remote_request` lines (web page, player API, PO token, JS challenge)
-  - `format_resolution`, including one `format_test` per `--check-formats` test download
-  - `transfer_wait` (format chosen until first media bytes), `transfer`, `post_processing`
+  - `format_resolution`, including a `format_test` line for each format yt-dlp decides to test
+  - `transfer_wait` (format chosen until first media bytes), `transfer`, `post_processing`.
+    `site_required_delay` is the part of the wait YouTube imposes before a download may start
   - `process_exit` (last output until exit), `process_cleanup` (exit until pipes closed), `process_total`
   - `filesystem` for the bot's own file checks; `op=stat-output` has the exact file size
 - `status=unavailable` means nothing observable reveals that duration. Metadata runs print only
@@ -248,7 +261,10 @@ docker logs discord-music-bot 2>&1 | grep -E 'PERF.*status=(failed|cancelled)'
 - `Playing` is a server-side proxy for first audio. The player can report it before the voice
   connection is ready; the summary then has `voice_ready=false`, and the later
   `playing_voice_wait` line's `elapsed` shows when audio could actually be sent.
-- Lyrics load alongside playback and may be logged after the summary.
+- `background=true` marks work playback does not wait for: status messages, saving, indexing,
+  enrichment and lyrics. These lines may follow the summary.
+- `first_audio` is the time until the player was playing into a ready voice connection, without
+  time spent in the queue.
 
 ## Legal Notice
 

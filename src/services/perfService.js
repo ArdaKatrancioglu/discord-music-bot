@@ -22,7 +22,8 @@ const NOOP_TRACE = Object.freeze({
   markDequeued: noop,
   finish: noop,
   abort: noop,
-  cancelQueued: noop
+  cancelQueued: noop,
+  background: () => NOOP_TRACE
 });
 
 function formatMs(value) {
@@ -80,8 +81,15 @@ class PlayTrace {
     const elapsed = formatMs(endedAt - this.receivedAt);
     this.write(
       `[PERF][${this.id}] ${stage.padEnd(25)}${durationText.padStart(12)}  elapsed=${elapsed}ms` +
-        formatDetails({ ...details, track: this.trackId })
+        formatDetails({ ...details, ...this.extra, track: this.trackId })
     );
+  }
+
+  // The same request, for work that playback does not wait for.
+  background() {
+    const child = Object.create(this);
+    child.extra = { background: true };
+    return child;
   }
 
   event(stage, details) {
@@ -280,6 +288,11 @@ function watchPlayback(trace, { player, connection, resource, isCurrent }) {
     player.off('stateChange', check);
     connection?.off('stateChange', check);
   };
+  // Playing into a ready connection is the closest the server can observe to audible playback.
+  const reportFirstAudio = () =>
+    trace.record('first_audio', trace.now() - trace.receivedAt - (trace.queueWaitMs || 0), {
+      excludes_queue_wait: trace.queueWaitMs === null ? null : true
+    });
   function check() {
     const { state } = player;
     const current = isCurrent();
@@ -298,6 +311,7 @@ function watchPlayback(trace, { player, connection, resource, isCurrent }) {
       trace.finish('playing', { voice_ready: voiceReady });
       // The player reports Playing once audio is decoded, even without a usable connection. It
       // then auto-pauses, so also report when it is playing into a ready connection.
+      if (voiceReady) reportFirstAudio();
       if (!voiceReady && connection) {
         endVoiceWait = trace.start('playing_voice_wait');
         connection.on('stateChange', check);
@@ -305,6 +319,7 @@ function watchPlayback(trace, { player, connection, resource, isCurrent }) {
       }
     } else if (voiceReady) {
       endVoiceWait();
+      reportFirstAudio();
     } else {
       return;
     }
