@@ -175,7 +175,6 @@ function runYtDlpDownload({
       path.dirname(ffmpegPath) || ffmpegPath,
       '--no-playlist',
       '--force-ipv4',
-      '--check-formats',
       '--retries',
       '3',
       '--fragment-retries',
