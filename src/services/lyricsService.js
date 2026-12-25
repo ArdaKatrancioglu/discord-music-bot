@@ -293,6 +293,8 @@ async function fetchSyncedLyrics(track, signal, trace = NOOP_TRACE) {
     return null;
   }
   endCacheLookup({ cache: 'miss' });
+  // Without a title no search result could be matched to the track.
+  if (!normalize(identity.title)) return null;
 
   let searchCount = 0;
   const search = async (searchIdentity, label) => {
@@ -566,18 +568,11 @@ async function runLyricsWorker(
         url: track?.url || null
       },
       parsedIdentity: parseTrackIdentity(track),
-      errorName: error.name,
-      errorMessage: error.message,
-      errorCause: error.cause?.message || null
+      errorName: error?.name,
+      errorMessage: error?.message,
+      errorCause: error?.cause?.message || null
     });
-    session.lyricsEnabled = false;
-    session.lyricsStatus = 'unavailable';
-    session.lyricsLines = null;
-    session.currentLyricIndex = -1;
-    require('./playerUiService')
-      .requestPlayerUpdate(session, { expectedPlaybackGeneration: playbackGeneration })
-      .catch(() => {});
-    notifyLyricsUnavailable(session, 'Lyrics could not be loaded for this track.');
+    showLyricsFailed(session, playbackGeneration);
     return;
   }
 
@@ -599,14 +594,7 @@ async function runLyricsWorker(
       return;
     }
     console.warn(`[Lyrics] Giving up for ${trackLabel(track)}: no synchronized lyrics available.`);
-    session.lyricsEnabled = false;
-    session.lyricsStatus = 'unavailable';
-    session.lyricsLines = null;
-    session.currentLyricIndex = -1;
-    require('./playerUiService')
-      .requestPlayerUpdate(session, { expectedPlaybackGeneration: playbackGeneration })
-      .catch(() => {});
-    notifyLyricsUnavailable(session, 'Lyrics unavailable.');
+    hideLyrics(session, playbackGeneration, 'unavailable', 'Lyrics unavailable.');
     return;
   }
 
@@ -647,6 +635,21 @@ async function runLyricsWorker(
   }
 }
 
+function hideLyrics(session, playbackGeneration, status, notice) {
+  session.lyricsEnabled = false;
+  session.lyricsStatus = status;
+  session.lyricsLines = null;
+  session.currentLyricIndex = -1;
+  require('./playerUiService')
+    .requestPlayerUpdate(session, { expectedPlaybackGeneration: playbackGeneration })
+    .catch(() => {});
+  notifyLyricsUnavailable(session, notice);
+}
+
+function showLyricsFailed(session, playbackGeneration) {
+  hideLyrics(session, playbackGeneration, 'failed', 'Lyrics could not be loaded for this track.');
+}
+
 function startLyricsWorker(session, trace) {
   if (!session?.lyricsEnabled || !session.currentTrack) return;
   stopLyricsWorker(session);
@@ -673,9 +676,24 @@ function startLyricsWorker(session, trace) {
     lyricsGeneration,
     controller.signal,
     trace
-  ).finally(() => {
-    if (session.lyricsGeneration === lyricsGeneration) session.lyricsTask = null;
-  });
+  )
+    .catch((error) => {
+      // Nothing awaits the worker, so this is the last place that can contain its errors.
+      console.warn('[Lyrics] Worker failed; playback is unaffected.', {
+        guildId: session.guildId,
+        sourceTrack: trackLabel(track),
+        playbackGeneration,
+        errorName: error?.name,
+        errorMessage: error?.message,
+        stack: error?.stack
+      });
+      if (isWorkerCurrent(session, track, playbackGeneration, lyricsGeneration)) {
+        showLyricsFailed(session, playbackGeneration);
+      }
+    })
+    .finally(() => {
+      if (session.lyricsGeneration === lyricsGeneration) session.lyricsTask = null;
+    });
 }
 
 function notifyLyricsUnavailable(session, content) {

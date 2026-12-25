@@ -1,11 +1,31 @@
 // titleUtils.js
 const path = require('path');
 
+// Library metadata may be missing or malformed; anything that is not usable text becomes ''.
+function cleanText(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return typeof value === 'string' ? value.toWellFormed().trim() : '';
+}
+
+function firstText(...values) {
+  for (const value of values) {
+    const text = cleanText(value);
+    if (text) return text;
+  }
+  return '';
+}
+
+function getTrackTitle(track) {
+  return (
+    firstText(track?.title, track?.videoTitle, track?.displayTitle, track?.realTitle) ||
+    unsanitizeTitle(cleanText(track?.titleSan)) ||
+    'Unknown track'
+  );
+}
+
 function formatTrackName(track) {
-  const title = String(
-    track?.title || track?.videoTitle || track?.displayTitle || 'Unknown track'
-  ).trim();
-  const artist = String(track?.artist || '').trim();
+  const title = getTrackTitle(track);
+  const artist = cleanText(track?.artist);
   return artist ? `${artist} – ${title}` : title;
 }
 
@@ -45,6 +65,9 @@ function shuffle(arr) {
 }
 
 module.exports = {
+  cleanText,
+  firstText,
+  getTrackTitle,
   formatTrackName,
   sanitizeTitle,
   unsanitizeTitle,

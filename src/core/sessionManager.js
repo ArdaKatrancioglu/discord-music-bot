@@ -134,13 +134,21 @@ function attachPlayerEvents(guildId) {
 }
 
 function connectVoice(guildId, channelId, adapterCreator, trace) {
-  return trace.measure('voice_connect', () =>
+  const connection = trace.measure('voice_connect', () =>
     joinVoiceChannel({
       channelId,
       guildId,
       adapterCreator
     })
   );
+  // joinVoiceChannel may return an existing connection. Without a listener, Node ends the
+  // process on a network error; the voice library changes the connection state itself.
+  if (!connection.listenerCount('error')) {
+    connection.on('error', (error) => {
+      console.warn('[Voice] Connection error:', { guildId, errorMessage: error?.message });
+    });
+  }
+  return connection;
 }
 
 function createSession(guildId, channelId, adapterCreator, trace) {
@@ -243,7 +251,30 @@ function ensureSession(guildId, channelId, adapterCreator, trace = NOOP_TRACE) {
   return session;
 }
 
+// Forgets a track that cannot be started, so that repeating it cannot loop forever.
+function dropUnplayableTrack(session, track) {
+  session.cachePool = (session.cachePool || []).filter((item) => item !== track);
+  if (!session.looping) return;
+  session.loopQueue = session.loopQueue.filter((item) => item !== track);
+  // playNext advances the index first, so step back to continue with the following track.
+  session.loopIndex--;
+  if (!session.loopQueue.length) {
+    session.looping = false;
+    session.loopCount = 0;
+    session.loopIndex = 0;
+  }
+}
+
+// Player events call this without awaiting it, so it must never reject.
 async function playNext(guildId) {
+  try {
+    await startNextTrack(guildId);
+  } catch (error) {
+    console.error('[Playback] Could not advance the queue:', { guildId }, error);
+  }
+}
+
+async function startNextTrack(guildId) {
   const session = sessions.get(guildId);
   if (!session || session.disconnecting) {
     cancelQueuedTraces(session?.queue, 'session-closed');
@@ -316,21 +347,36 @@ async function playNext(guildId) {
 
   scheduleAutoplayCheck(session.autoplayClient, session.autoplayMessage, guildId, session);
 
-  const isWebm = track.filePath.endsWith('.webm');
-
-  const resource = measureAudioResource(trace, () =>
-    createAudioResource(track.filePath, {
-      inputType: isWebm ? StreamType.WebmOpus : StreamType.Arbitrary
-    })
-  );
-  const generation = session.playbackGeneration;
-  watchPlayback(trace, {
-    player: session.player,
-    connection: session.connection,
-    resource,
-    isCurrent: () => session.currentTrack === track && session.playbackGeneration === generation
-  });
-  session.player.play(resource);
+  try {
+    if (typeof track.filePath !== 'string' || !track.filePath) {
+      throw new Error('Track has no audio file');
+    }
+    const isWebm = track.filePath.endsWith('.webm');
+    const resource = measureAudioResource(trace, () =>
+      createAudioResource(track.filePath, {
+        inputType: isWebm ? StreamType.WebmOpus : StreamType.Arbitrary
+      })
+    );
+    const generation = session.playbackGeneration;
+    watchPlayback(trace, {
+      player: session.player,
+      connection: session.connection,
+      resource,
+      isCurrent: () => session.currentTrack === track && session.playbackGeneration === generation
+    });
+    session.player.play(resource);
+  } catch (error) {
+    console.error('[Playback] Skipping a track that could not be started:', {
+      guildId,
+      trackId: track.id ?? null,
+      errorName: error?.name,
+      errorMessage: error?.message
+    });
+    trace.finish('failure', { reason: 'playback-start-failed' });
+    recordPlaybackEnd(session, 'error');
+    dropUnplayableTrack(session, track);
+    return startNextTrack(guildId);
+  }
   recordPlaybackStart(session, track);
 
   const { startPlayerUi } = require('../services/playerUiService');

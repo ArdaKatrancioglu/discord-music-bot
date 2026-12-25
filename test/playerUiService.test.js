@@ -347,3 +347,108 @@ test('parentheses in song names remain unchanged and the YouTube URL stays click
   assert.match(embed.description, /A lyric \(with parentheses\)/);
   assert.doesNotMatch(JSON.stringify(embed), /\\\\[()]/);
 });
+
+const MISSING_TEXT = [undefined, null, '', '   ', '\n\t', {}, [], NaN];
+
+test('missing or malformed metadata always renders a valid embed', () => {
+  for (const value of MISSING_TEXT) {
+    for (const lyricsEnabled of [true, false]) {
+      for (const status of ['loading', 'failed', 'unavailable', 'plain', 'synced', undefined]) {
+        const track = {
+          title: value,
+          displayTitle: value,
+          artist: value,
+          album: value,
+          url: value,
+          thumbnail: value,
+          artworkUrl: value,
+          duration: value
+        };
+        for (const currentTrack of [track, { ...track, videoTitle: value ?? null }]) {
+          const embed = buildPlayerPayload(
+            createSession({
+              currentTrack,
+              queue: [currentTrack],
+              lyricsEnabled,
+              lyricsStatus: status,
+              lyricsLines: value,
+              lyricsPlainText: value
+            })
+          ).embeds[0].toJSON();
+          assert.equal(embed.title, 'Unknown track');
+          assert.equal(embed.footer.text, 'Up Next: Unknown track');
+          assert.equal(embed.thumbnail, undefined);
+          assert.equal(embed.url, undefined);
+          assert.match(embed.fields[0].value, /--:--$/);
+          if (lyricsEnabled) assert.match(embed.description, /\S/);
+          else assert.equal(embed.description, undefined);
+        }
+      }
+    }
+  }
+});
+
+test('loading, failed and unavailable lyrics have distinct descriptions', () => {
+  const describe = (lyricsStatus) =>
+    buildPlayerPayload(
+      createSession({ currentTrack: { title: 'Song' }, lyricsStatus, lyricsLines: null })
+    ).embeds[0].toJSON().description;
+  assert.equal(describe('loading'), 'Loading lyrics…');
+  assert.equal(describe('failed'), 'Lyrics could not be loaded.');
+  assert.equal(describe('unavailable'), 'Lyrics unavailable.');
+  assert.equal(describe('synced'), 'Lyrics unavailable.');
+});
+
+test('invalid artwork falls back to the next usable image or none', () => {
+  const thumbnail = (track) =>
+    buildPlayerPayload(createSession({ currentTrack: { title: 'Song', ...track } }))
+      .embeds[0].toJSON().thumbnail?.url;
+  const valid = 'https://example.com/cover.jpg';
+  for (const artworkUrl of ['cover.jpg', '//example.com/a.jpg', 'ftp://example.com/a.jpg', 42]) {
+    assert.equal(thumbnail({ artworkUrl, thumbnail: valid }), valid);
+    assert.equal(
+      thumbnail({ artworkUrl, url: 'https://youtu.be/bpOSxM0rNPM' }),
+      'https://i.ytimg.com/vi/bpOSxM0rNPM/hqdefault.jpg'
+    );
+    assert.equal(thumbnail({ artworkUrl }), undefined);
+  }
+  assert.equal(thumbnail({ artworkUrl: `https://example.com/${'a'.repeat(3000)}` }), undefined);
+});
+
+test('unknown durations render a placeholder', () => {
+  for (const duration of [undefined, null, 0, -5, NaN, Infinity, '3:45', {}]) {
+    assert.match(buildProgressBar(5, duration), /^00:05 {2}●─{19} {2}--:--$/);
+  }
+});
+
+test('oversized metadata and lyrics stay within Discord limits', () => {
+  const long = '*'.repeat(9000);
+  const track = { title: long, artist: long, url: `https://example.com/${'('.repeat(1500)}` };
+  const lyrics = [98, 101, 106].map((timestamp) => ({ timestamp, text: long }));
+  for (const lyricsStatus of ['synced', 'plain']) {
+    const embed = buildPlayerPayload(
+      createSession({
+        currentTrack: track,
+        queue: [track],
+        lyricsStatus,
+        lyricsLines: lyrics,
+        lyricsPlainText: long
+      })
+    ).embeds[0].toJSON();
+    const total =
+      embed.title.length +
+      embed.description.length +
+      embed.footer.text.length +
+      embed.fields.reduce((sum, field) => sum + field.name.length + field.value.length, 0);
+    assert.ok(total <= 6000, `${total} characters`);
+  }
+});
+
+test('lyric lines without text and malformed entries stay visible and valid', () => {
+  const embed = buildPlayerPayload(
+    createSession({
+      lyricsLines: [null, { text: 'no time' }, { timestamp: 101, text: ' ' }, { timestamp: 106 }]
+    })
+  ).embeds[0].toJSON();
+  assert.ok(embed.description.endsWith('▶ **♪**\n\n♪'));
+});

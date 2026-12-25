@@ -14,7 +14,10 @@ function startPlaylistFeeder(guildId, channel, list, pushFn, interval = 30000) {
 
   function tick() {
     if (state.index >= state.list.length) {
-      channel.send('Playlist added.');
+      // The playlist is complete even if its notification cannot be delivered.
+      channel.send('Playlist added.').catch((error) => {
+        console.warn('[Playlist] Could not send completion message:', error?.message);
+      });
       stopPlaylistFeeder(guildId);
       return;
     }

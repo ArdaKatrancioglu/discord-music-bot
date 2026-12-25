@@ -22,7 +22,8 @@ function scheduleAutoplayCheck(client, message, guildId, session) {
   const duration = Number(session.currentTrack.duration);
   const startedAt = session.trackStartedAt;
 
-  if (!duration || !startedAt) return;
+  // Autoplay cannot be timed when the duration is unknown or malformed.
+  if (!Number.isFinite(duration) || duration <= 0 || !startedAt) return;
 
   const lookaheadSeconds = session.autoplayLookaheadSeconds || 60;
   const elapsedSeconds = (Date.now() - startedAt) / 1000;

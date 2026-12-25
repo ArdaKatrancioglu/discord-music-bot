@@ -83,11 +83,14 @@ async function processPlayRequest(client, message, query, trace) {
       statusMessage?.edit ? statusMessage.edit({ content }) : message.reply(content)
     );
   }
+  // The track is already queued here, so a failed status message must not fail the request:
+  // that would search for and queue the same song a second time.
   async function finishStatus(startedImmediately, track) {
-    if (startedImmediately) {
-      await statusMessage?.delete?.().catch(() => {});
-    } else {
-      await respond(`Added to queue · ${formatTrackName(track)}`);
+    try {
+      if (startedImmediately) await statusMessage?.delete?.();
+      else await respond(`Added to queue · ${formatTrackName(track)}`);
+    } catch (error) {
+      console.warn('[Play] Could not update status message:', error?.message);
     }
   }
 
@@ -149,7 +152,14 @@ async function processPlayRequest(client, message, query, trace) {
     trace.skip('index_sync', 'cache-hit', { phase: 'new-track' });
     if (!cached.duration && meta?.duration) {
       cached.duration = meta.duration;
-      trace.measure('library_persist', () => addTrackToCache(cached));
+      try {
+        trace.measure('library_persist', () => addTrackToCache(cached));
+      } catch (error) {
+        console.warn('[Library] Could not save track duration:', {
+          trackId: cached.id,
+          errorMessage: error?.message
+        });
+      }
     } else {
       trace.skip('library_persist', 'cache-hit');
     }

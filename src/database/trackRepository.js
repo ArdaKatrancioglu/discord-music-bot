@@ -41,8 +41,21 @@ function toRow(track) {
   return row;
 }
 
+// One record with unreadable optional fields must not make the whole library unavailable.
+function parseExtra(row) {
+  if (!row.extra) return {};
+  try {
+    const extra = JSON.parse(row.extra);
+    if (extra && typeof extra === 'object' && !Array.isArray(extra)) return extra;
+  } catch {
+    // Reported below together with other unusable values.
+  }
+  console.warn('[Library] Ignoring malformed extra metadata:', { track: row.video_id || row.id });
+  return {};
+}
+
 function toTrack(row, artists) {
-  const track = row.extra ? JSON.parse(row.extra) : {};
+  const track = parseExtra(row);
   for (const [property, column] of Object.entries(COLUMNS)) track[property] = row[column];
   for (const [property, column] of Object.entries(OPTIONAL_COLUMNS))
     if (row[column] !== null) track[property] = row[column];

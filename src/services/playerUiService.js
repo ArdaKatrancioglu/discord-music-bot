@@ -11,19 +11,53 @@ const {
   getPlaybackPosition,
   parseTrackIdentity
 } = require('./lyricsService');
-const { formatTrackName: formatDisplayName } = require('../utils/titleUtils');
+const {
+  cleanText,
+  firstText,
+  formatTrackName: formatDisplayName,
+  getTrackTitle
+} = require('../utils/titleUtils');
 
 const PLAYER_CUSTOM_ID_PREFIX = 'music-player:';
 const PROGRESS_SEGMENTS = 20;
 const PLAYER_UPDATE_WHEN_LAST_MS = 3000;
 const PLAYER_UPDATE_WHEN_NOT_LAST_MS = 10000;
+// Discord allows 4096 description characters and 6000 per embed. These limits keep the worst
+// case (every character escaped) below both.
+const MAX_TITLE_LENGTH = 256;
+const MAX_ARTIST_LENGTH = 256;
+const MAX_ARTIST_LINK_LENGTH = 512;
+const MAX_LYRIC_LINE_LENGTH = 400;
+const MAX_PLAIN_LYRICS_LENGTH = 2600;
+const MAX_FOOTER_LENGTH = 1024;
+const MAX_URL_LENGTH = 2048;
 
 function playerCustomId(session, action) {
   return `${PLAYER_CUSTOM_ID_PREFIX}${session.guildId}:${action}`;
 }
 
+function toSeconds(value) {
+  const seconds = Number(value);
+  return Number.isFinite(seconds) && seconds > 0 ? seconds : 0;
+}
+
+function truncate(text, limit) {
+  // Never leave half of a surrogate pair behind.
+  return text.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '');
+}
+
+function toHttpUrl(value) {
+  try {
+    const url = new URL(cleanText(value));
+    const supported = url.protocol === 'https:' || url.protocol === 'http:';
+    return supported && url.href.length <= MAX_URL_LENGTH ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
 function formatDuration(seconds) {
-  const safeSeconds = Math.max(0, Math.floor(Number(seconds) || 0));
+  const safeSeconds = Math.floor(toSeconds(seconds));
   const hours = Math.floor(safeSeconds / 3600);
   const minutes = Math.floor((safeSeconds % 3600) / 60);
   const remainder = safeSeconds % 60;
@@ -34,8 +68,8 @@ function formatDuration(seconds) {
 }
 
 function buildProgressBar(position, duration, segments = PROGRESS_SEGMENTS) {
-  const safeDuration = Math.max(0, Number(duration) || 0);
-  const safePosition = Math.max(0, Number(position) || 0);
+  const safeDuration = toSeconds(duration);
+  const safePosition = toSeconds(position);
   const ratio = safeDuration ? Math.min(1, safePosition / safeDuration) : 0;
   const marker = Math.min(segments - 1, Math.floor(ratio * segments));
   const bar = Array.from({ length: segments }, (_, index) => (index === marker ? '●' : '─')).join(
@@ -51,26 +85,22 @@ function escapeMarkdown(value) {
 
 function getDisplayIdentity(track) {
   if (track?.videoTitle !== undefined) return track;
-  const displayTrack = {
+  return parseTrackIdentity({
     ...track,
-    title:
-      track?.videoTitle !== undefined
-        ? track?.title
-        : track?.displayTitle || track?.realTitle || track?.title
-  };
-  return parseTrackIdentity(displayTrack);
+    title: firstText(track?.displayTitle, track?.realTitle, track?.title),
+    artist: cleanText(track?.artist)
+  });
 }
 
 function getArtworkUrl(track) {
-  if (track?.artworkUrl) return track.artworkUrl;
-  if (track?.thumbnail) return track.thumbnail;
-  if (!track?.url) return null;
+  const artwork = toHttpUrl(track?.artworkUrl) || toHttpUrl(track?.thumbnail);
+  if (artwork) return artwork;
   try {
     const url = new URL(track.url);
     let videoId = null;
     if (url.hostname === 'youtu.be') videoId = url.pathname.slice(1).split('/')[0];
     if (url.hostname.endsWith('youtube.com')) videoId = url.searchParams.get('v');
-    return videoId ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` : null;
+    return videoId ? toHttpUrl(`https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`) : null;
   } catch {
     return null;
   }
@@ -85,23 +115,42 @@ function getUpNextTrack(session) {
 
 function formatTrackName(track) {
   if (!track) return 'Queue empty';
-  return formatDisplayName(getDisplayIdentity(track));
+  const identity = getDisplayIdentity(track);
+  return formatDisplayName({ ...track, ...identity, title: getDisplayTitle(track, identity) });
+}
+
+function getDisplayTitle(track, identity) {
+  return cleanText(identity.title) || getTrackTitle(track);
+}
+
+function formatLyric(line) {
+  return escapeMarkdown(truncate(cleanText(line?.text), MAX_LYRIC_LINE_LENGTH));
+}
+
+// Lines without words (instrumental breaks) still need visible content.
+function renderLyric(line, active = false) {
+  const text = formatLyric(line);
+  if (active) return `▶ **${text || '♪'}**`;
+  return text ? `♪ ${text}` : '♪';
 }
 
 function buildLyricsText(session) {
   if (!session.lyricsEnabled) return null;
-  if (session.lyricsStatus === 'plain' && session.lyricsPlainText) {
-    return escapeMarkdown(session.lyricsPlainText).slice(0, 2600);
+  const plainText = cleanText(session.lyricsPlainText);
+  if (session.lyricsStatus === 'plain' && plainText) {
+    return truncate(escapeMarkdown(plainText), MAX_PLAIN_LYRICS_LENGTH);
   }
   if (session.lyricsStatus === 'loading') return 'Loading lyrics…';
-  if (session.lyricsStatus !== 'synced' || !session.lyricsLines?.length) {
-    return 'Lyrics unavailable.';
-  }
+  if (session.lyricsStatus === 'failed') return 'Lyrics could not be loaded.';
+  const lines = Array.isArray(session.lyricsLines)
+    ? session.lyricsLines.filter((line) => Number.isFinite(line?.timestamp))
+    : [];
+  if (session.lyricsStatus !== 'synced' || !lines.length) return 'Lyrics unavailable.';
 
   const position = getLyricsPosition(session);
-  const activeIndex = findActiveLineIndex(session.lyricsLines, position);
-  const activeLine = session.lyricsLines[activeIndex];
-  const nextLine = session.lyricsLines[activeIndex + 1];
+  const activeIndex = findActiveLineIndex(lines, position);
+  const activeLine = lines[activeIndex];
+  const nextLine = lines[activeIndex + 1];
   const nextTime = nextLine?.timestamp ?? Number(session.currentTrack?.duration);
   // Start-only lyrics cannot tell us when singing stops. Hold the line for
   // ten seconds before marking a long interval as instrumental.
@@ -118,25 +167,19 @@ function buildLyricsText(session) {
     : nextTime > 10;
   if (instrumental) {
     return [
-      activeLine ? `♪ ${escapeMarkdown(activeLine.text)}` : null,
+      activeLine ? renderLyric(activeLine) : null,
       '▶ **♪**',
-      nextLine ? `♪ ${escapeMarkdown(nextLine.text)}` : null
+      nextLine ? renderLyric(nextLine) : null
     ]
       .filter(Boolean)
       .join('\n\n');
   }
   const center = Math.max(0, activeIndex);
   const start = Math.max(0, center - 1);
-  const end = Math.min(session.lyricsLines.length - 1, center + 1);
-  const rendered = [];
-
-  for (let index = start; index <= end; index++) {
-    const line = escapeMarkdown(session.lyricsLines[index].text);
-    if (index === activeIndex) rendered.push(`▶ **${line}**`);
-    else rendered.push(`♪ ${line}`);
-  }
-
-  return rendered.join('\n\n');
+  return lines
+    .slice(start, center + 2)
+    .map((line) => renderLyric(line, line === activeLine))
+    .join('\n\n');
 }
 
 function buildPlayerPayload(session, { stopped = false } = {}) {
@@ -148,25 +191,20 @@ function buildPlayerPayload(session, { stopped = false } = {}) {
   } else {
     const track = session.currentTrack;
     const identity = getDisplayIdentity(track);
-    const displayTitle = String(identity.title || track.title || 'Unknown track').trim();
     // Discord's embed title is already emphasized and links to the embed URL.
     // Avoid nested Markdown links, which can expose escapes in some clients.
-    const title = displayTitle.slice(0, 256).replace(/[\uD800-\uDBFF]$/, '');
-    embed.setTitle(title);
-    try {
-      const url = new URL(track.url);
-      if (url.protocol === 'https:' || url.protocol === 'http:') embed.setURL(url.href);
-    } catch {
-      // Keep the title readable when a legacy track has no valid URL.
-    }
+    embed.setTitle(truncate(getDisplayTitle(track, identity), MAX_TITLE_LENGTH));
+    // The title stays readable when a legacy track has no valid URL.
+    const url = toHttpUrl(track.url);
+    if (url) embed.setURL(url);
     const description = [];
-    const artist = String(identity.artist || '').trim();
+    const artist = truncate(cleanText(identity.artist), MAX_ARTIST_LENGTH);
     if (artist) {
       const label = escapeMarkdown(artist);
       // Keep the artist secondary to the song title while preserving its link.
-      const url = embed.data.url;
       const linkUrl = url?.replace(/\(/g, '%28').replace(/\)/g, '%29');
-      description.push(linkUrl ? `*[${label}](${linkUrl})*` : `*${label}*`);
+      const linked = linkUrl && linkUrl.length <= MAX_ARTIST_LINK_LENGTH;
+      description.push(linked ? `*[${label}](${linkUrl})*` : `*${label}*`);
     }
 
     const upNext = getUpNextTrack(session);
@@ -181,12 +219,18 @@ function buildPlayerPayload(session, { stopped = false } = {}) {
       statusParts.push(`🔊 Volume: ${Math.round(Number(session.volume))}%`);
     }
 
-    embed.setDescription(description.join('\n\n'));
+    // Without an artist and with lyrics hidden there is nothing to describe, and Discord
+    // rejects an empty description.
+    if (description.length) embed.setDescription(description.join('\n\n'));
     embed.addFields({ name: '\u200b', value: progress });
     if (statusParts.length) {
       embed.addFields({ name: '\u200b', value: statusParts.join('  •  ') });
     }
-    if (upNext) embed.setFooter({ text: `Up Next: ${formatTrackName(upNext)}` });
+    if (upNext) {
+      embed.setFooter({
+        text: truncate(`Up Next: ${formatTrackName(upNext)}`, MAX_FOOTER_LENGTH)
+      });
+    }
     const artworkUrl = getArtworkUrl(track);
     if (artworkUrl) embed.setThumbnail(artworkUrl);
   }
@@ -268,6 +312,26 @@ function isUnknownMessage(error) {
   return error?.code === 10008 || error?.rawError?.code === 10008;
 }
 
+// The panel is optional: failures are reported here and never reach the playback code. Updates
+// repeat every few seconds, so a persistent failure is logged once per track until one succeeds.
+function reportUiFailure(session, stage, error) {
+  const message = error?.message || String(error);
+  const failure = `${session.playbackGeneration}:${stage}:${message}`;
+  if (session.playerUiFailure === failure) return;
+  session.playerUiFailure = failure;
+  console.warn(`[Player UI] Could not ${stage}; playback is unaffected.`, {
+    guildId: session.guildId,
+    trackId: session.currentTrack?.id ?? null,
+    playbackGeneration: session.playbackGeneration,
+    errorName: error?.name,
+    errorCode: error?.code,
+    errorMessage: message,
+    // Discord.js groups validation errors and hides the reasons in this list.
+    causes: error?.errors,
+    stack: error?.stack
+  });
+}
+
 async function writePlayerMessage(session, options = {}) {
   const expectedGeneration = options.expectedPlaybackGeneration;
   if (expectedGeneration !== undefined && expectedGeneration !== session.playbackGeneration) {
@@ -303,7 +367,7 @@ async function writePlayerMessage(session, options = {}) {
         session.playerChannelId = null;
         session.playerUiSignature = null;
       } else {
-        console.warn('[Player UI] Could not move player message to the bottom:', error.message);
+        reportUiFailure(session, 'move player message to the bottom', error);
       }
     }
   }
@@ -315,9 +379,10 @@ async function writePlayerMessage(session, options = {}) {
       session.playerMessageId = session.playerMessage.id;
       session.playerChannelId = session.playerMessage.channelId;
       session.playerUiSignature = signature;
+      session.playerUiFailure = null;
       return session.playerMessage;
     } catch (error) {
-      console.warn('[Player UI] Could not edit player message:', error.message);
+      reportUiFailure(session, 'edit player message', error);
       if (!isUnknownMessage(error)) return null;
       session.playerMessage = null;
       session.playerMessageId = null;
@@ -333,18 +398,26 @@ async function writePlayerMessage(session, options = {}) {
     session.playerMessageId = message.id;
     session.playerChannelId = message.channelId;
     session.playerUiSignature = signature;
+    session.playerUiFailure = null;
     return message;
   } catch (error) {
-    console.warn('[Player UI] Could not create player message:', error.message);
+    reportUiFailure(session, 'create player message', error);
     return null;
   }
 }
 
+// Resolves to null instead of rejecting when the panel cannot be rendered or delivered, so a
+// failed update can neither interrupt its caller nor block the updates queued behind it.
 function requestPlayerUpdate(session, options = {}) {
   if (!session) return Promise.resolve(null);
   const previous = session.playerUiUpdateQueue || Promise.resolve();
-  const update = previous.catch(() => {}).then(() => writePlayerMessage(session, options));
-  session.playerUiUpdateQueue = update.catch(() => {});
+  const update = previous
+    .then(() => writePlayerMessage(session, options))
+    .catch((error) => {
+      reportUiFailure(session, 'update the player panel', error);
+      return null;
+    });
+  session.playerUiUpdateQueue = update;
   return update;
 }
 
@@ -369,10 +442,12 @@ function schedulePlayerUiUpdate(session) {
     session.playerUiTimer = null;
     try {
       await requestPlayerUpdate(session, { expectedPlaybackGeneration, allowRepost });
-    } finally {
       if (session.currentTrack && session.playbackGeneration === expectedPlaybackGeneration) {
         schedulePlayerUiUpdate(session);
       }
+    } catch (error) {
+      // Nothing awaits a timer callback: an escaping rejection would end the process.
+      reportUiFailure(session, 'refresh the player panel', error);
     }
   }, delay);
   session.playerUiTimer.unref?.();
@@ -505,7 +580,7 @@ async function handlePlayerInteraction(interaction) {
         flags: MessageFlags.Ephemeral
       });
     }
-  } else if (action === 'offset-minus' || action === 'offset-plus') {
+  } else if ((action === 'offset-minus' || action === 'offset-plus') && session.currentTrack) {
     const direction = action === 'offset-plus' ? 1 : -1;
     const currentOffset = Number(session.currentTrack?.lyricsOffset) || 0;
     const nextOffset = Math.max(-15, Math.min(15, currentOffset + direction));

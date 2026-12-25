@@ -71,6 +71,11 @@ client.once('ready', () => {
   console.log(generateDependencyReport());
 });
 
+// Discord.js also reports rejected async listeners here; without a listener they end the process.
+client.on('error', (error) => {
+  console.error('[Discord] Client error:', error);
+});
+
 client.on('messageCreate', (message) => {
   // Tüm logic commandHandler içinde
   handleMessage(client, message);
@@ -98,7 +103,11 @@ client.on('voiceStateUpdate', async (oldState, newState) => {
   const guildId = guild?.id;
   if (!guildId) return;
 
-  await disconnectIfChannelEmpty(guildId, guild);
+  try {
+    await disconnectIfChannelEmpty(guildId, guild);
+  } catch (error) {
+    console.error('[Voice] Could not handle voice state update:', { guildId }, error);
+  }
 });
 
 // Başlat
