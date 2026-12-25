@@ -1,15 +1,22 @@
 const fs = require('fs');
 const path = require('path');
 const { parseCachedMp3Filename } = require('../utils/titleUtils');
-const { atomicWrite } = require('./atomicFile');
-const { migrateLocalLibrary, normalizeTrack, readLibrary } = require('./libraryMigration');
+const { getDatabase } = require('../database/store');
+const { TrackRepository } = require('../database/trackRepository');
 const { readLyrics, writeLyrics } = require('./lyricsStore');
-const { resolveIndexPath, libraryMusicDirectory, MEDIA_FILE_PATTERN } = require('./libraryPaths');
+const {
+  databasePath,
+  resolveIndexPath,
+  libraryMusicDirectory,
+  MEDIA_FILE_PATTERN
+} = require('./libraryPaths');
 
+// The legacy index location still identifies the library directory.
 const indexPath = resolveIndexPath();
 if (
   !process.env.MUSIC_INDEX_PATH &&
   !fs.existsSync(indexPath) &&
+  !fs.existsSync(databasePath(indexPath)) &&
   fs.existsSync(path.resolve('downloadedMusic/index.json'))
 ) {
   throw new Error(
@@ -23,85 +30,93 @@ if (fs.existsSync(root) && fs.readdirSync(root).some((file) => MEDIA_FILE_PATTER
     'Legacy flat media layout detected. Stop the bot and run npm run migrate:layout first.'
   );
 }
-fs.mkdirSync(musicDir, { recursive: true });
-// A corrupt existing index must never be silently replaced with an empty library.
-let index = fs.existsSync(indexPath) ? migrateLocalLibrary(indexPath) : { version: 2, tracks: [] };
 
-function saveIndex(next) {
-  atomicWrite(indexPath, JSON.stringify(next, null, 2));
-  index = next;
+const database = getDatabase();
+const tracks = new TrackRepository(database);
+const dataVersion = database.prepare('PRAGMA data_version');
+
+// Search and shuffle need the whole library, so keep the last read, by internal key.
+// data_version only reports commits from other connections; own writes refresh their record.
+let snapshot = null;
+let snapshotVersion;
+function allTracks() {
+  const version = dataVersion.get().data_version;
+  if (!snapshot || version !== snapshotVersion) {
+    snapshot = new Map(tracks.entries().map(({ key, track }) => [key, track]));
+    snapshotVersion = version;
+  }
+  return [...snapshot.values()];
 }
 
-for (const file of fs.readdirSync(musicDir)) {
-  if (!MEDIA_FILE_PATTERN.test(file)) continue;
-  const full = path.join(musicDir, file);
-  const { id, titleSan, title } = parseCachedMp3Filename(file);
-  const exists = index.tracks.some(
-    (track) =>
-      track.filePath === full ||
-      (id && track.id === id) ||
-      (!id && !track.id && track.titleSan === titleSan)
-  );
-  if (!exists)
-    index.tracks.push(
-      normalizeTrack({
-        id,
-        title,
-        videoTitle: title,
-        titleSan,
-        filePath: full,
-        url: id ? `https://www.youtube.com/watch?v=${id}` : null
-      })
+function refreshSnapshot(key) {
+  const track = tracks.findByKey(key);
+  snapshot?.set(key, track);
+  return track;
+}
+
+function addUntrackedMedia() {
+  const found = [];
+  for (const file of fs.readdirSync(musicDir)) {
+    if (!MEDIA_FILE_PATTERN.test(file)) continue;
+    const filePath = path.join(musicDir, file);
+    const { id, titleSan, title } = parseCachedMp3Filename(file);
+    const track = {
+      id,
+      title,
+      videoTitle: title,
+      titleSan,
+      filePath,
+      url: id ? `https://www.youtube.com/watch?v=${id}` : null
+    };
+    const alreadyFound = found.some((other) =>
+      id ? other.id === id : !other.id && other.titleSan === titleSan
     );
+    if (!alreadyFound && !tracks.has(track)) found.push(track);
+  }
+  if (found.length) tracks.insertMany(found);
 }
-saveIndex(index);
+
+fs.mkdirSync(musicDir, { recursive: true });
+addUntrackedMedia();
 
 function getTrackFromCache({ id, titleSan }) {
   if (id) {
-    return (
-      index.tracks.find((track) => track.id === id) ||
-      index.tracks.find(
-        (track) =>
-          !/^[A-Za-z0-9_-]{11}$/.test(track.id || '') &&
-          track.filePath &&
-          parseCachedMp3Filename(path.basename(track.filePath)).id === id
-      ) ||
-      null
+    const track = tracks.findByVideoId(id);
+    if (track) return track;
+    // Old filename parsing stored some malformed IDs; the filename still has the real one.
+    const misidentified = allTracks().find(
+      (item) =>
+        !/^[A-Za-z0-9_-]{11}$/.test(item.id || '') &&
+        item.filePath &&
+        parseCachedMp3Filename(path.basename(item.filePath)).id === id
     );
+    return misidentified ? { ...misidentified } : null;
   }
-  return titleSan ? index.tracks.find((track) => track.titleSan === titleSan) || null : null;
+  return titleSan ? tracks.findByTitle(titleSan) : null;
 }
 
 function addTrackToCache(track) {
-  const next = readLibrary(indexPath);
-  const position = next.tracks.findIndex(
-    (item) =>
-      (track.id && item.id === track.id) ||
-      (track.filePath && item.filePath === track.filePath) ||
-      (!track.id && !item.id && track.titleSan && item.titleSan === track.titleSan)
+  const key = tracks.save(
+    track.lyrics && !readLyrics(indexPath, track.lyrics) ? { ...track, lyrics: null } : track
   );
-  const merged = normalizeTrack(position >= 0 ? { ...next.tracks[position], ...track } : track);
-  if (merged.lyrics && !readLyrics(indexPath, merged.lyrics)) merged.lyrics = null;
-  if (position >= 0) next.tracks[position] = merged;
-  else next.tracks.push(merged);
-  saveIndex(next);
-  return merged;
+  return { ...refreshSnapshot(key) };
 }
 
 function updateTrackLyrics(trackId, lyrics) {
   if (!trackId) return false;
   try {
-    const next = readLibrary(indexPath);
-    const track = next.tracks.find((item) => item.id === trackId);
-    if (!track) return false;
+    let reference = null;
     if (lyrics && typeof lyrics === 'object') {
-      const reference = writeLyrics(indexPath, track, lyrics);
+      const track = tracks.findByVideoId(trackId);
+      reference = track && writeLyrics(indexPath, track, lyrics);
       if (!reference) return false;
-      track.lyrics = reference;
-    } else if (lyrics === null) track.lyrics = null;
-    else if (readLyrics(indexPath, lyrics)) track.lyrics = lyrics;
-    else return false;
-    saveIndex(next);
+    } else if (lyrics !== null) {
+      if (!readLyrics(indexPath, lyrics)) return false;
+      reference = lyrics;
+    }
+    const key = tracks.setLyrics(trackId, reference);
+    if (key === null) return false;
+    refreshSnapshot(key);
     return true;
   } catch (error) {
     console.warn('[Lyrics Cache] Could not persist lyrics:', error.message);
@@ -111,13 +126,9 @@ function updateTrackLyrics(trackId, lyrics) {
 
 function updateTrackLyricsOffset(trackId, lyricsOffset, titleSan) {
   try {
-    const next = readLibrary(indexPath);
-    const track = next.tracks.find((item) =>
-      trackId ? item.id === trackId : titleSan && item.titleSan === titleSan
-    );
-    if (!track) return false;
-    track.lyricsOffset = Number(lyricsOffset) || 0;
-    saveIndex(next);
+    const key = tracks.setLyricsOffset({ id: trackId, titleSan }, Number(lyricsOffset) || 0);
+    if (key === null) return false;
+    refreshSnapshot(key);
     return true;
   } catch (error) {
     console.warn('[Lyrics Offset] Could not persist offset:', error.message);
@@ -126,12 +137,10 @@ function updateTrackLyricsOffset(trackId, lyricsOffset, titleSan) {
 }
 
 function listAllCachedTracksUnique() {
-  return index.tracks.map((track) => ({ ...track }));
+  return allTracks().map((track) => ({ ...track }));
 }
 
-console.log(
-  `[Init] Indexed library media: ${new Set(index.tracks.map((track) => track.filePath)).size} file(s)`
-);
+console.log(`[Init] Library: ${tracks.count()} track(s)`);
 module.exports = {
   indexPath,
   musicDir,

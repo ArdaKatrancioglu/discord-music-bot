@@ -6,7 +6,10 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 
 const musicIndexModule = path.resolve(__dirname, '../src/core/musicIndex.js');
-const { normalizeTrack } = require('../src/core/libraryMigration');
+const { normalizeTrack } = require('../src/core/trackModel');
+const { importLegacyData } = require('../src/database/legacyImport');
+const { openDatabase } = require('../src/database/database');
+const { TrackRepository } = require('../src/database/trackRepository');
 const { readLyrics } = require('../src/core/lyricsStore');
 const lyricsServiceModule = path.resolve(__dirname, '../src/services/lyricsService.js');
 
@@ -40,6 +43,8 @@ test('updateTrackLyrics changes only the matching track lyrics field', () => {
     JSON.stringify(originalIndex, null, 2),
     'utf8'
   );
+  const legacyText = fs.readFileSync(path.join(dataDirectory, 'index.json'), 'utf8');
+  importLegacyData({ indexPath: path.join(dataDirectory, 'index.json') });
 
   const script = `
     const { updateTrackLyrics, updateTrackLyricsOffset } = require(${JSON.stringify(musicIndexModule)});
@@ -59,9 +64,10 @@ test('updateTrackLyrics changes only the matching track lyrics field', () => {
 
   try {
     assert.equal(child.status, 0, child.stderr);
-    const updatedIndex = JSON.parse(
-      fs.readFileSync(path.join(dataDirectory, 'index.json'), 'utf8')
-    );
+    const db = openDatabase(path.join(dataDirectory, 'bot.sqlite'), { readOnly: true });
+    const updatedIndex = { tracks: new TrackRepository(db).list() };
+    db.close();
+    assert.equal(fs.readFileSync(path.join(dataDirectory, 'index.json'), 'utf8'), legacyText);
     assert.deepEqual(updatedIndex.tracks[0], {
       ...normalizeTrack(originalIndex.tracks[0]),
       lyrics: 'lyrics/track-1.ttml',
@@ -73,7 +79,6 @@ test('updateTrackLyrics changes only the matching track lyrics field', () => {
         .timestamp,
       12.34
     );
-    assert.equal(updatedIndex.version, 2);
 
     const cacheReadScript = `
       const { enableLyrics, disableLyrics } = require(${JSON.stringify(lyricsServiceModule)});

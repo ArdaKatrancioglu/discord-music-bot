@@ -12,6 +12,7 @@ const {
 const { destroyAllConnections, disconnectIfChannelEmpty } = require('./src/core/sessionManager');
 const { listAllCachedTracksUnique } = require('./src/core/musicIndex');
 const { initializeCachedSearch, closeCachedSearch } = require('./src/services/cacheSearchService');
+const { closeDatabase } = require('./src/database/store');
 const { latencyMonitor } = require('./src/services/latencyService');
 const { exec } = require('child_process');
 
@@ -36,21 +37,20 @@ function stopBgutilContainer() {
   });
 }
 
-process.on('SIGINT', () => {
-  console.log('\n[Shutdown] Caught SIGINT (Ctrl+C)');
+// One handler per signal: process.exit() would prevent any later handler from running.
+function shutdown(reason) {
+  console.log(reason);
   latencyMonitor.stop();
+  // Records the final playback statistics, so it must run before the database closes.
+  destroyAllConnections();
   closeCachedSearch();
+  closeDatabase();
   stopBgutilContainer();
   process.exit(0);
-});
+}
 
-process.on('SIGTERM', () => {
-  console.log('[Shutdown] SIGTERM received');
-  latencyMonitor.stop();
-  closeCachedSearch();
-  stopBgutilContainer();
-  process.exit(0);
-});
+process.on('SIGINT', () => shutdown('\n[Shutdown] Caught SIGINT (Ctrl+C)'));
+process.on('SIGTERM', () => shutdown('[Shutdown] SIGTERM received'));
 
 // Discord Client
 const client = new Client({
@@ -99,16 +99,6 @@ client.on('voiceStateUpdate', async (oldState, newState) => {
   if (!guildId) return;
 
   await disconnectIfChannelEmpty(guildId, guild);
-});
-
-// Graceful shutdown
-process.on('SIGINT', () => {
-  destroyAllConnections();
-  process.exit(0);
-});
-process.on('SIGTERM', () => {
-  destroyAllConnections();
-  process.exit(0);
 });
 
 // Başlat

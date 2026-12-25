@@ -13,11 +13,11 @@ async function prepareLibrary(options) {
   });
   let search;
   try {
-    search = searchIndex.synchronize(result.index.tracks);
+    search = searchIndex.synchronize(result.library);
   } finally {
     searchIndex.close();
   }
-  const recognized = result.index.tracks.filter((track) => track.artist).length;
+  const recognized = result.library.filter((track) => track.artist).length;
   console.log(
     `[Prepare] ${recognized}/${result.tracks} recognized music tracks; other videos retain their fallback titles.`
   );

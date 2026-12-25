@@ -65,8 +65,13 @@ test('new download immediately persists normalized metadata and queues the origi
       assert.equal(queued.id, 'bpOSxM0rNPM');
       assert.equal(queued.filePath, filePath);
       assert.equal(indexedTrack.title, 'Song');
-      const library = JSON.parse(fs.readFileSync(process.env.MUSIC_INDEX_PATH, 'utf8'));
-      const track = library.tracks.find(t => t.id === 'bpOSxM0rNPM');
+      const { getDatabase } = require(path.join(root, 'src/database/store.js'));
+      const { TrackRepository } = require(path.join(root, 'src/database/trackRepository.js'));
+      const library = new TrackRepository(getDatabase()).list();
+      assert.equal(library.length, 1);
+      const track = library[0];
+      assert.deepEqual(track.artists, [{ name: 'Artist', id: 'UCartist' }]);
+      assert.equal(fs.existsSync(process.env.MUSIC_INDEX_PATH), false);
       assert.equal(track.videoTitle, 'Artist - Song (Official Video)');
       assert.equal(track.lyrics, null);
       assert.equal(track.album, 'Album');

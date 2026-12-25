@@ -1,7 +1,8 @@
 const path = require('path');
 const fs = require('fs');
 const { DatabaseSync } = require('node:sqlite');
-const { readLibrary } = require('../src/core/libraryMigration');
+const { openLibraryDatabase } = require('../src/database/store');
+const { TrackRepository } = require('../src/database/trackRepository');
 const { MusicSearchIndex } = require('../src/core/musicSearchIndex');
 const { trackKey } = require('../src/core/searchText');
 const { libraryCacheDirectory, resolveIndexPath } = require('../src/core/libraryPaths');
@@ -9,8 +10,14 @@ const { organizeLibraryFiles } = require('../src/core/libraryCleanup');
 
 function rebuildSearch(indexPath = resolveIndexPath()) {
   indexPath = path.resolve(indexPath);
-  // Read only: a missing or corrupt index must never trigger cleanup.
-  const library = readLibrary(indexPath);
+  // Read only: a missing or corrupt library must never trigger cleanup.
+  const libraryDatabase = openLibraryDatabase(indexPath, { readOnly: true });
+  let tracks;
+  try {
+    tracks = new TrackRepository(libraryDatabase).list();
+  } finally {
+    libraryDatabase.close();
+  }
   const dataDirectory = libraryCacheDirectory(indexPath);
   if (fs.existsSync(dataDirectory) && !fs.lstatSync(dataDirectory).isDirectory()) {
     throw new Error(`Cannot organize library: ${dataDirectory} is not a directory`);
@@ -34,8 +41,8 @@ function rebuildSearch(indexPath = resolveIndexPath()) {
       guard.exec('PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; ROLLBACK;');
     }
     index = new MusicSearchIndex({ storePath, exclusive: true });
-    result = index.synchronize(library.tracks, { rebuild: true });
-    const expected = new Set(library.tracks.map(trackKey)).size;
+    result = index.synchronize(tracks, { rebuild: true });
+    const expected = new Set(tracks.map(trackKey)).size;
     if (
       result.indexed !== expected ||
       index.db.prepare('PRAGMA integrity_check').get().integrity_check !== 'ok'

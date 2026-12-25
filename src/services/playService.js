@@ -32,12 +32,12 @@ const {
 const { attachTrace, createTrace } = require('./perfService');
 
 const repeatedQueries = new RepeatedQueryTracker();
-const { indexPath } = require('../core/musicIndex');
-const { libraryDataFile } = require('../core/libraryPaths');
-const { normalizeTrack } = require('../core/libraryMigration');
+const { getDatabase } = require('../database/store');
+const { MusicMetadataRepository } = require('../database/musicMetadataRepository');
+const { normalizeTrack } = require('../core/trackModel');
 const { YouTubeMusicResolver, applyMusicMetadata } = require('../core/youtubeMusicMetadata');
 const musicResolver = new YouTubeMusicResolver({
-  cachePath: libraryDataFile(indexPath, 'youtube-music-cache.json')
+  cache: new MusicMetadataRepository(getDatabase())
 });
 
 async function handlePlayRequest(client, message, query, { receivedAt } = {}) {

@@ -1,7 +1,9 @@
 const path = require('path');
-const { migrateLibrary } = require('../src/core/libraryMigration');
+const { enrichLibrary } = require('../src/core/libraryEnrichment');
 const { YouTubeMusicResolver } = require('../src/core/youtubeMusicMetadata');
-const { libraryDataFile, resolveIndexPath } = require('../src/core/libraryPaths');
+const { databasePath, resolveIndexPath } = require('../src/core/libraryPaths');
+const { openLibraryDatabase } = require('../src/database/store');
+const { MusicMetadataRepository } = require('../src/database/musicMetadataRepository');
 
 function argumentsFor(argv) {
   const options = { dryRun: false, offline: false, overwrite: false };
@@ -26,25 +28,33 @@ function argumentsFor(argv) {
 }
 
 async function runMigration(options) {
-  if (!options.offline)
-    options.resolver = new YouTubeMusicResolver({
-      // Dry runs must not create even a metadata cache on disk.
-      cachePath: options.dryRun
-        ? undefined
-        : libraryDataFile(options.indexPath, 'youtube-music-cache.json')
-    });
+  const db = openLibraryDatabase(options.indexPath, { readOnly: options.dryRun });
   let lastLog = 0;
-  const result = await migrateLibrary({
-    ...options,
-    onProgress: ({ position, tracks, enriched, attempted }) => {
-      if (Date.now() - lastLog > 10000) {
-        console.log(`[Migration] ${position}/${tracks}, metadata: ${enriched}/${attempted}`);
-        lastLog = Date.now();
+  let result;
+  try {
+    const resolver = options.offline
+      ? undefined
+      : new YouTubeMusicResolver({
+        // Dry runs must not write even cached lookups.
+        cache: options.dryRun ? new Map() : new MusicMetadataRepository(db)
+      });
+    result = await enrichLibrary({
+      ...options,
+      db,
+      databaseFile: databasePath(options.indexPath),
+      resolver,
+      onProgress: ({ position, tracks, enriched, attempted }) => {
+        if (Date.now() - lastLog > 10000) {
+          console.log(`[Migration] ${position}/${tracks}, metadata: ${enriched}/${attempted}`);
+          lastLog = Date.now();
+        }
       }
-    }
-  });
-  const { index, ...report } = result;
-  console.log(`[Migration] Library version: ${index.version}`);
+    });
+  } finally {
+    db.close();
+  }
+  const report = { ...result };
+  delete report.library;
   console.log(JSON.stringify({ dryRun: options.dryRun, ...report }, null, 2));
   console.log(
     'Run npm run rebuild:search to refresh the lexical index, or use prepare:library to do both.'

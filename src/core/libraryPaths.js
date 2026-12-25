@@ -15,6 +15,10 @@ function libraryMusicDirectory(indexPath) {
   return path.join(path.dirname(path.resolve(indexPath)), 'music');
 }
 
+function databasePath(indexPath) {
+  return path.join(path.dirname(path.resolve(indexPath)), 'bot.sqlite');
+}
+
 const MEDIA_FILE_PATTERN = /\.(mp3|m4a|webm|mp4|opus|ogg|flac|wav)$/i;
 
 function libraryDataFile(indexPath, name) {
@@ -32,6 +36,7 @@ function libraryDataFile(indexPath, name) {
 }
 
 module.exports = {
+  databasePath,
   libraryCacheDirectory,
   libraryDataFile,
   libraryMusicDirectory,

@@ -16,7 +16,7 @@ require.cache[voicePath].exports = {
 const ui = require('../src/services/playerUiService');
 ui.startPlayerUi = async () => {};
 const { sessions, playNext } = require('../src/core/sessionManager');
-const { normalizeTrack } = require('../src/core/libraryMigration');
+const { normalizeTrack } = require('../src/core/trackModel');
 
 test('migrated songs and non-music videos play using their original downloaded path and ID', async () => {
   for (const source of [

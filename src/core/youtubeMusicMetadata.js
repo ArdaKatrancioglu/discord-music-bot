@@ -1,5 +1,3 @@
-const fs = require('fs');
-const { atomicWrite } = require('./atomicFile');
 const { NOOP_TRACE, describeError } = require('../services/perfService');
 
 const DAY = 86400000;
@@ -117,21 +115,19 @@ async function createMusicClient() {
 }
 
 class YouTubeMusicResolver {
-  constructor({ createClient = createMusicClient, cachePath, minGapMs = 350, retries = 1 } = {}) {
+  constructor({
+    createClient = createMusicClient,
+    cache = new Map(),
+    minGapMs = 350,
+    retries = 1
+  } = {}) {
     this.createClient = createClient;
-    this.cachePath = cachePath;
+    // Anything with Map-like get/set, such as MusicMetadataRepository.
+    this.cache = cache;
     this.minGapMs = minGapMs;
     this.retries = retries;
-    this.cache = {};
     this.queue = Promise.resolve();
     this.lastRequest = 0;
-    if (cachePath && fs.existsSync(cachePath)) {
-      try {
-        this.cache = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
-      } catch {
-        /* refresh corrupt cache */
-      }
-    }
   }
 
   request(operation, { trace = NOOP_TRACE, ...details } = {}) {
@@ -154,7 +150,7 @@ class YouTubeMusicResolver {
       return null;
     }
     const endEnrichment = trace.start('music_enrichment');
-    const cached = this.cache[track.id];
+    const cached = this.cache.get(track.id);
     if (!refresh && cached && Date.now() - cached.at < (cached.metadata ? 30 * DAY : DAY)) {
       endEnrichment({ cache: 'hit', matched: Boolean(cached.metadata) });
       return cached.metadata
@@ -219,11 +215,14 @@ class YouTubeMusicResolver {
             /* Album information is optional; the verified track remains useful. */
           }
         }
-        this.cache[track.id] = { at: Date.now(), metadata };
-        if (this.cachePath)
+        try {
           trace.measure('music_cache_write', () =>
-            atomicWrite(this.cachePath, JSON.stringify(this.cache, null, 2))
+            this.cache.set(track.id, { at: Date.now(), metadata })
           );
+        } catch (error) {
+          // The lookup itself succeeded; failing to cache it must not trigger a retry.
+          console.warn('[YouTube Music] Could not cache lookup:', error.message);
+        }
         endAttempt();
         endEnrichment({ cache: 'miss', matched: Boolean(metadata) });
         return metadata;

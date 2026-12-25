@@ -12,6 +12,7 @@
     "lint:fix": "eslint . --fix",
     "test": "node --require ./scripts/test-env.js --test",
     "check": "npm run format && npm run lint:fix",
+    "migrate:sqlite": "node scripts/migrate-sqlite.js",
     "migrate:library": "node scripts/migrate-library.js",
     "prepare:library": "node scripts/prepare-library.js",
     "rebuild:search": "node scripts/rebuild-search.js",

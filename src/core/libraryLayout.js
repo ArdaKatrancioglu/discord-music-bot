@@ -1,11 +1,16 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { DatabaseSync } = require('node:sqlite');
-const { readLibrary } = require('./libraryMigration');
+const { readLibrary } = require('../database/legacyImport');
+const { lockOfflineLibrary } = require('./offlineGuard');
 const { atomicWrite } = require('./atomicFile');
 const { organizeLibraryFiles } = require('./libraryCleanup');
-const { resolveIndexPath, libraryMusicDirectory, MEDIA_FILE_PATTERN } = require('./libraryPaths');
+const {
+  databasePath,
+  resolveIndexPath,
+  libraryMusicDirectory,
+  MEDIA_FILE_PATTERN
+} = require('./libraryPaths');
 const { parseCachedMp3Filename } = require('../utils/titleUtils');
 
 function isFile(file) {
@@ -44,7 +49,10 @@ function migrateLayout({ indexPath = resolveIndexPath(), dryRun = false, playbac
   indexPath = path.resolve(indexPath);
   const root = path.dirname(indexPath),
     musicDir = libraryMusicDirectory(indexPath);
-  const library = readLibrary(indexPath);
+  // After the SQLite migration only stray media can need moving; startup then adds it.
+  const library = fs.existsSync(databasePath(indexPath))
+    ? { tracks: [] }
+    : readLibrary(indexPath);
   for (const directory of [musicDir, path.join(root, 'cache'), path.join(root, 'stats')]) {
     if (fs.existsSync(directory) && !fs.lstatSync(directory).isDirectory())
       throw new Error(`${directory} must be a directory`);
@@ -111,15 +119,8 @@ function migrateLayout({ indexPath = resolveIndexPath(), dryRun = false, playbac
   if (dryRun) return report;
 
   // Keep media and index operations out of a live bot's library.
-  const guards = [];
+  const release = lockOfflineLibrary(root, { except: indexPath });
   try {
-    for (const name of ['search.sqlite', '.bot-data/search.sqlite', 'cache/search.sqlite']) {
-      const file = path.join(root, name);
-      if (!isFile(file) || file === indexPath) continue;
-      const db = new DatabaseSync(file);
-      guards.push(db);
-      db.exec('PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; ROLLBACK;');
-    }
     fs.mkdirSync(musicDir, { recursive: true });
     for (const move of moves) fs.renameSync(move.source, move.destination);
     // The unchanged source index remains readable until every media move succeeds.
@@ -127,12 +128,8 @@ function migrateLayout({ indexPath = resolveIndexPath(), dryRun = false, playbac
     for (const duplicate of duplicates) fs.unlinkSync(duplicate);
     report.organized = organizeLibraryFiles(indexPath, { removeObsolete: false });
     return report;
-  } catch (error) {
-    if (/database is locked|database is busy/i.test(error.message))
-      throw new Error('Stop the bot before migrating the data layout.', { cause: error });
-    throw error;
   } finally {
-    for (const db of guards) db.close();
+    release();
   }
 }
 

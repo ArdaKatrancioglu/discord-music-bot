@@ -1,0 +1,97 @@
+// Ordered schema migrations. PRAGMA user_version stores how many have been applied.
+// Never edit a released entry; append a new one instead.
+const MIGRATIONS = [
+  `
+  -- id is the stable internal key; AUTOINCREMENT guarantees it is never reused.
+  -- video_id is NULL only for media whose filename carries no YouTube ID.
+  CREATE TABLE tracks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    video_id TEXT UNIQUE,
+    title TEXT NOT NULL,
+    artist TEXT,
+    album TEXT,
+    year INTEGER,
+    video_title TEXT NOT NULL,
+    display_title TEXT,
+    title_san TEXT NOT NULL,
+    file_path TEXT,
+    url TEXT,
+    duration REAL,
+    thumbnail TEXT,
+    artwork_url TEXT,
+    music_id TEXT,
+    metadata_source TEXT,
+    lyrics_path TEXT,
+    lyrics_offset REAL,
+    extra TEXT
+  );
+  CREATE INDEX tracks_file_path ON tracks(file_path);
+  CREATE INDEX tracks_title_san ON tracks(title_san);
+
+  CREATE TABLE track_artists (
+    track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    artist_id TEXT,
+    name TEXT NOT NULL,
+    PRIMARY KEY (track_id, position)
+  ) WITHOUT ROWID;
+
+  -- Lookups happen before a track joins the library, so this cannot reference tracks.
+  -- metadata is an opaque cached response; NULL records a confirmed negative match.
+  CREATE TABLE music_metadata_cache (
+    video_id TEXT PRIMARY KEY,
+    fetched_at INTEGER NOT NULL,
+    metadata TEXT
+  ) WITHOUT ROWID;
+
+  CREATE TABLE analytics_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE analytics_counters (
+    scope TEXT NOT NULL,
+    name TEXT NOT NULL,
+    value REAL NOT NULL,
+    PRIMARY KEY (scope, name)
+  ) WITHOUT ROWID;
+  CREATE TABLE analytics_attempts (
+    pipeline TEXT NOT NULL,
+    cookie_mode TEXT NOT NULL,
+    strategy TEXT NOT NULL,
+    name TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    successes INTEGER NOT NULL DEFAULT 0,
+    failures INTEGER NOT NULL DEFAULT 0,
+    total_duration_ms INTEGER NOT NULL DEFAULT 0,
+    total_bytes INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (pipeline, cookie_mode, strategy)
+  ) WITHOUT ROWID;
+  CREATE TABLE analytics_attempt_errors (
+    pipeline TEXT NOT NULL,
+    cookie_mode TEXT NOT NULL,
+    strategy TEXT NOT NULL,
+    classification TEXT NOT NULL,
+    count INTEGER NOT NULL,
+    PRIMARY KEY (pipeline, cookie_mode, strategy, classification),
+    FOREIGN KEY (pipeline, cookie_mode, strategy)
+      REFERENCES analytics_attempts(pipeline, cookie_mode, strategy) ON DELETE CASCADE
+  ) WITHOUT ROWID;
+  CREATE TABLE analytics_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at TEXT NOT NULL,
+    type TEXT NOT NULL,
+    details TEXT NOT NULL
+  );
+
+  -- One row per JSON file already transferred, so an import can never run twice.
+  CREATE TABLE legacy_imports (
+    source TEXT PRIMARY KEY,
+    sha256 TEXT NOT NULL,
+    records INTEGER NOT NULL,
+    imported_at TEXT NOT NULL
+  ) WITHOUT ROWID;
+  `
+];
+
+module.exports = { MIGRATIONS };

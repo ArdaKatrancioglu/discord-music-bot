@@ -19,10 +19,4 @@ function atomicWrite(file, content) {
   }
 }
 
-function backupFile(file) {
-  const backup = `${file}.backup-${Date.now()}-${crypto.randomUUID()}`;
-  fs.copyFileSync(file, backup, fs.constants.COPYFILE_EXCL);
-  return backup;
-}
-
-module.exports = { atomicWrite, backupFile };
+module.exports = { atomicWrite };

@@ -130,14 +130,11 @@ The project directory structure should be:
 ```
 project/
 ├── data/                            # Persistent bot data (Docker bind mount)
-│   ├── index.json                   # Track metadata and file references
+│   ├── bot.sqlite                   # Library, metadata lookup cache and statistics
 │   ├── music/                       # Audio/video media and resumable downloads
 │   ├── lyrics/                      # Per-track TTML lyrics
-│   ├── cache/
-│   │   ├── search.sqlite            # Rebuildable SQLite FTS5 search index
-│   │   └── youtube-music-cache.json # YouTube Music lookup cache
-│   └── stats/
-│       └── analytics.json           # Persistent request/playback statistics
+│   └── cache/
+│       └── search.sqlite            # Rebuildable SQLite FTS5 search index
 │
 ├── src/
 │   ├── commands/
@@ -145,11 +142,13 @@ project/
 │   │
 │   ├── core/
 │   │   ├── binaries.js               # Platform-aware ffmpeg / yt-dlp resolver
-│   │   ├── musicIndex.js             # Persistent MP3 cache & index manager
+│   │   ├── musicIndex.js             # Music library: lookups, updates, media scan
 │   │   ├── playlist_feeder.js        # Feeds playlist items into queue over time
 │   │   ├── playlist_scraper.js       # Extracts playlist items (URL → track list)
 │   │   ├── sessionManager.js         # Voice sessions, players, queues
 │   │   └── youtubeMetadata.js        # Metadata fetcher (yt-dlp flat extraction)
+│   │
+│   ├── database/                     # SQLite schema, repositories and JSON import
 │   │
 │   ├── utils/
 │       ├── playlistUtils.js          # Playlist detection & helper utilities
@@ -193,7 +192,7 @@ project/
 ### Performance
 
 - Uses parallel downloaders (**`aria2c`** if available).
-- Runtime analytics are stored in `data/stats/analytics.json`, which persists through the
+- Runtime analytics are stored in `data/bot.sqlite`, which persists through the
   Docker volume. It records success/failure counts, timings, error classifications, fallback
   usage, downloaded bytes, cache hits, and tracks started/completed/skipped/stopped.
 - Utilizes **in-memory caching** for fast responses.
@@ -288,6 +287,54 @@ Permission is hereby granted, free of charge, to any person obtaining a copy of 
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
 
+## Storage
+
+All persistent state lives in one SQLite database, `data/bot.sqlite`:
+
+| Tables                 | Contents                                                           |
+| :--------------------- | :----------------------------------------------------------------- |
+| `tracks`               | Library. `id` is a stable internal key, `video_id` the YouTube ID  |
+| `track_artists`        | Structured artists of a track, in order                            |
+| `music_metadata_cache` | Cached YouTube Music lookups, including confirmed misses           |
+| `analytics_*`          | Counters, per-strategy attempts and errors, the last 200 events    |
+| `legacy_imports`       | Which JSON files were imported, with their hash                    |
+
+Audio and TTML lyrics stay on disk and are referenced by path. `cache/search.sqlite` is a
+separate, disposable index derived from `tracks`.
+
+- Only `src/database/` contains SQL for this data. Commands and services use
+  `musicIndex`, `analyticsService` and the metadata resolver.
+- Schema changes are appended to `src/database/schema.js` and applied at startup.
+- WAL mode with `synchronous=NORMAL`: a power cut can lose the most recent changes but does
+  not corrupt the database. Keep `data/` on a local disk, not a network share.
+- To back up, stop the bot and copy `data/`. A copy of `bot.sqlite` alone, taken while the
+  bot is running, can miss recent changes that are still in `bot.sqlite-wal`.
+
+### Migrate from the JSON files
+
+Earlier versions stored `index.json`, `cache/youtube-music-cache.json` and
+`stats/analytics.json`. The bot refuses to start while any of them has not been imported:
+
+```sh
+docker compose stop discord-bot
+cp -a data data-backup
+docker compose build discord-bot
+docker compose run --rm --no-deps discord-bot npm run migrate:sqlite -- --dry-run
+docker compose run --rm --no-deps discord-bot npm run migrate:sqlite
+docker compose up -d
+```
+
+The import runs in one transaction and compares every stored record with its source before
+committing; any difference cancels it. Duplicates are merged (the first one wins, as lookups
+always behaved), and everything skipped or changed is listed as a note. A corrupt library
+stops the import. A corrupt lookup cache or statistics file is reported and starts empty.
+
+The JSON files are only read and never deleted, and are not used afterwards. Rerunning is
+safe: imported files are skipped. The search index is reused as it is. To roll back, stop
+the bot and run the previous version; it continues from the JSON files, without anything
+added since the migration. After rolling back, delete `bot.sqlite` (and its `-wal`/`-shm`
+files) before migrating again, otherwise the newer JSON changes are ignored.
+
 ## Music library v2
 
 Playback and downloads continue to use the original YouTube recording and existing audio
@@ -295,12 +342,10 @@ paths. YouTube Music metadata is resolved through `youtubei.js`; no Python servi
 additional music metadata provider is used. The existing Spotify playlist importer and
 Last.fm recommendation feature are unchanged.
 
-The index is stored at `data/index.json` by default. `BOT_DATA_DIR` changes the data
-root, and `MUSIC_INDEX_PATH` can override the index file. Media is stored in the
-sibling `music/` directory, TTML in `lyrics/`, derived data in `cache/`, and persistent
-analytics in `stats/`. Docker mounts `./data` at `/app/data`.
-The document contains `{ "version": 2, "tracks": [...] }`, retaining other existing
-application fields. A track has this shape (values are illustrative):
+The library is stored in `data/bot.sqlite`. `BOT_DATA_DIR` changes the data root.
+`MUSIC_INDEX_PATH` can still name a legacy index file; the database is kept beside it. Media is stored in the
+sibling `music/` directory, TTML in `lyrics/`, and derived data in `cache/`. Docker mounts
+`./data` at `/app/data`. A track has this shape (values are illustrative):
 
 ```json
 {
@@ -332,19 +377,18 @@ title that was never saved. Existing malformed legacy IDs are preserved rather t
 silently changing their identities; the filename parser now correctly reads exactly
 11 ID characters for new records.
 
-### Migration
+### Metadata enrichment
 
-Stop the bot before running a migration: the bot and migration must not write the same
-index concurrently. Install dependencies with `npm ci`, then run:
+Import JSON data first (see [Storage](#storage)) and stop the bot, then run:
 
 ```sh
-# Inspect the offline schema/lyrics conversion without changing files.
+# Preview without network requests or changes.
 npm run migrate:library -- --dry-run --offline
 
-# Convert storage and enrich up to 20 unresolved tracks per run.
+# Enrich up to 20 unresolved tracks per run.
 npm run migrate:library -- --batch-size 20
 
-# Repeat to continue; resolved tracks and valid TTML files are retained.
+# Repeat to continue; resolved tracks are retained.
 npm run migrate:library -- --batch-size 20
 
 # Rebuild the local lexical search database.
@@ -356,23 +400,17 @@ Options: `--index /path/to/index.json`, `--dry-run`, `--offline`,
 `--overwrite-metadata` (explicitly replace existing artist/title corrections).
 Dry runs can perform lookups unless `--offline` is supplied, but write no files.
 Network failures leave entries usable and retryable. Confirmed negative matches are
-cached for one day; successful metadata for 30 days in `cache/youtube-music-cache.json`.
+cached for one day; successful metadata for 30 days in `bot.sqlite`.
 Metadata lookups are serialized with a minimum gap and at most one retry. Optional
 song searches require a directly verified identity, the same title/version and artist
 set, and a duration within eight seconds. Unrelated watch-playlist recommendations
 are never used. A linked counterpart can supply the song identity without changing
 which recording plays. Release years come from music/album metadata, not upload dates.
 
-Before any index conversion, a sibling `index.json.backup-<timestamp>-<uuid>` file
-preserves the source. A successful `npm run rebuild:search` removes these index backups
-at the user’s request, so keep any external backup you want before running it. TTML and JSON use temporary files, fsync, and atomic renames.
-Each migrated track is checkpointed, so interrupted runs resume without reconverting
-successful entries. Restore a backup only while the bot is stopped; keep the `lyrics`
-directory with the corresponding index. Backups contain embedded lyrics when the
-source had them. No audio file is renamed, removed, or downloaded by migration.
-Normal startup also performs the backed-up offline conversion for legacy indexes;
-run the CLI to add network metadata. Corrupt indexes fail visibly instead of being
-overwritten with an empty library.
+Before the first change, a `bot.sqlite.backup-<timestamp>-<uuid>` copy preserves the
+database. Each track commits separately, so interrupted runs resume. Restore a backup only
+while the bot is stopped, after removing `bot.sqlite-wal` and `bot.sqlite-shm`. No audio file
+is renamed, removed, or downloaded.
 
 ### Lyrics and search
 
@@ -408,7 +446,7 @@ and a top-two score margin >= 0.045. Ambiguous or weak matches fall back to the
 existing YouTube search flow. Scores are relevance measures, not probabilities.
 Artist-only queries may be ambiguous when several songs share that artist.
 SQLite is bundled in Node; Node >= 22.13 is required (Docker uses Node 22).
-`cache/search.sqlite` is derived from `index.json`, updates incrementally, and can be
+`cache/search.sqlite` is derived from `bot.sqlite`, updates incrementally, and can be
 recreated without changing metadata, lyrics or audio. No external search service
 or model download is needed. Old embedding files are no longer used.
 
@@ -430,6 +468,7 @@ mv -T downloadedMusic data
 docker compose build discord-bot
 docker compose run --rm --no-deps discord-bot npm run migrate:layout -- --dry-run
 docker compose run --rm --no-deps discord-bot npm run migrate:layout
+docker compose run --rm --no-deps discord-bot npm run migrate:sqlite
 docker compose run --rm --no-deps discord-bot npm run rebuild:search
 docker compose up -d
 ```
@@ -468,6 +507,9 @@ Run from that directory on the server:
 docker compose stop discord-bot
 docker compose build discord-bot
 
+# Once, when upgrading from the JSON files.
+docker compose run --rm --no-deps discord-bot npm run migrate:sqlite
+
 # Optional preview; no metadata network requests and no file changes.
 docker compose run --rm --no-deps discord-bot npm run prepare:library -- --dry-run --offline --relocate-audio
 
@@ -478,7 +520,7 @@ docker compose up -d
 docker compose logs -f discord-bot
 ```
 
-`prepare:library` performs migration, YouTube Music enrichment and lexical indexing
+`prepare:library` performs path repair, YouTube Music enrichment and lexical indexing
 in that order. There is no default track limit. It uses the same backup, request
 throttling and checkpoint behavior as `migrate:library`. Rerun the command after an
 interruption; it reuses completed metadata and search entries. Recognized metadata corrections
@@ -486,9 +528,9 @@ are preserved unless `--overwrite-metadata` is explicitly supplied. Non-music vi
 and unrecognized songs keep their fallback titles and remain in the library.
 
 `--relocate-audio` is for changing machines or entering Docker: if an old absolute audio
-path is missing, it looks for the same filename beside `index.json`, or a single audio
+path is missing, it looks for the same filename in the data directory, or a single audio
 file with the same video ID. Only an existing file can replace the old path. No audio
-is downloaded or renamed. The old path is retained in the index backup. If audio is
+is downloaded or renamed. The old path is retained in the database backup. If audio is
 still missing, preparation reports a nonzero exit code after saving completed work.
 
 To limit one run to 50 unresolved metadata lookups, add `--batch-size 50`. To start at
@@ -496,7 +538,7 @@ another position, add `--offset 50` (zero-based). A full preparation without the
 is simplest for an established library. It can take several minutes depending on
 YouTube responses; unsuccessful recognition does not imply the video is a song.
 
-The index, media, TTML files and `cache/search.sqlite` remain in the host's mounted
+The database, media, TTML files and `cache/search.sqlite` remain in the host's mounted
 `data` folder. Compose `up` starts the bot; run preparation beforehand
 when enriching an existing library. For an already-enriched server library, run:
 

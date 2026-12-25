@@ -1,12 +1,33 @@
-const fs = require('fs');
-const path = require('path');
-const { indexPath } = require('../core/musicIndex');
-const { libraryDataFile } = require('../core/libraryPaths');
+const { openDatabase, transaction } = require('../database/database');
+const { getDatabase } = require('../database/store');
+const { AnalyticsRepository } = require('../database/analyticsRepository');
 
-const analyticsPath = libraryDataFile(indexPath, 'analytics.json');
-const RECENT_EVENT_LIMIT = 200;
 const analyticsEnabled =
   process.env.ANALYTICS_DISABLED !== 'true' && !process.env.NODE_TEST_CONTEXT;
+// Disabled analytics still count for the current process, but are never persisted.
+const repository = new AnalyticsRepository(
+  analyticsEnabled ? getDatabase() : openDatabase(':memory:')
+);
+const startedAt = new Date().toISOString();
+
+const TOTALS = [
+  'playRequests',
+  'searchRequests',
+  'urlRequests',
+  'playRequestSuccesses',
+  'playRequestFailures',
+  'playRequestDelegated',
+  'playRequestCancelled',
+  'cacheHits',
+  'tracksStarted',
+  'tracksCompleted',
+  'tracksSkipped',
+  'tracksStopped',
+  'playbackErrors',
+  'playbackShutdowns',
+  'totalPlayedMs',
+  'totalExpectedMs'
+];
 
 function emptyCounter() {
   return {
@@ -20,29 +41,11 @@ function emptyCounter() {
 }
 
 function createEmptyAnalytics() {
-  const now = new Date().toISOString();
   return {
     version: 1,
-    createdAt: now,
-    updatedAt: now,
-    totals: {
-      playRequests: 0,
-      searchRequests: 0,
-      urlRequests: 0,
-      playRequestSuccesses: 0,
-      playRequestFailures: 0,
-      playRequestDelegated: 0,
-      playRequestCancelled: 0,
-      cacheHits: 0,
-      tracksStarted: 0,
-      tracksCompleted: 0,
-      tracksSkipped: 0,
-      tracksStopped: 0,
-      playbackErrors: 0,
-      playbackShutdowns: 0,
-      totalPlayedMs: 0,
-      totalExpectedMs: 0
-    },
+    createdAt: startedAt,
+    updatedAt: startedAt,
+    totals: Object.fromEntries(TOTALS.map((name) => [name, 0])),
     cacheHitsBySource: {},
     playOutcomesBySource: {},
     playFailuresByReason: {},
@@ -74,181 +77,101 @@ function createEmptyAnalytics() {
   };
 }
 
-function mergeCounter(value) {
-  return {
-    ...emptyCounter(),
-    ...(value || {}),
-    errors: { ...(value?.errors || {}) }
-  };
-}
-
-function normalizeStrategyCounters(value) {
-  return Object.fromEntries(
-    Object.entries(value || {}).map(([key, counter]) => [key, mergeCounter(counter)])
-  );
-}
-
-function normalizeAnalytics(value) {
-  const empty = createEmptyAnalytics();
-  if (!value || typeof value !== 'object') return empty;
-
-  return {
-    ...empty,
-    ...value,
-    totals: { ...empty.totals, ...(value.totals || {}) },
-    cacheHitsBySource: { ...(value.cacheHitsBySource || {}) },
-    playOutcomesBySource: { ...(value.playOutcomesBySource || {}) },
-    playFailuresByReason: { ...(value.playFailuresByReason || {}) },
-    playbackBySource: { ...(value.playbackBySource || {}) },
-    metadata: {
-      ...empty.metadata,
-      ...(value.metadata || {}),
-      attempts: {
-        withoutCookies: mergeCounter(value.metadata?.attempts?.withoutCookies),
-        withCookies: mergeCounter(value.metadata?.attempts?.withCookies)
-      }
-    },
-    downloads: {
-      ...empty.downloads,
-      ...(value.downloads || {}),
-      attempts: {
-        withoutCookies: normalizeStrategyCounters(value.downloads?.attempts?.withoutCookies),
-        withCookies: normalizeStrategyCounters(value.downloads?.attempts?.withCookies)
-      }
-    },
-    recentEvents: Array.isArray(value.recentEvents)
-      ? value.recentEvents.slice(-RECENT_EVENT_LIMIT)
-      : []
-  };
-}
-
-function loadAnalytics() {
-  if (!analyticsEnabled) return createEmptyAnalytics();
+// Each event commits all of its changes together. Statistics must never break playback.
+function record(write) {
   try {
-    if (fs.existsSync(analyticsPath)) {
-      return normalizeAnalytics(JSON.parse(fs.readFileSync(analyticsPath, 'utf8')));
-    }
-  } catch (error) {
-    console.warn('[Analytics] Existing analytics.json could not be read:', error.message);
-  }
-  return createEmptyAnalytics();
-}
-
-let analytics = loadAnalytics();
-
-function saveAnalytics() {
-  if (!analyticsEnabled) return;
-  analytics.updatedAt = new Date().toISOString();
-  const temporaryPath = `${analyticsPath}.${process.pid}.tmp`;
-  try {
-    fs.mkdirSync(path.dirname(analyticsPath), { recursive: true });
-    fs.writeFileSync(temporaryPath, JSON.stringify(analytics, null, 2) + '\n', 'utf8');
-    fs.renameSync(temporaryPath, analyticsPath);
+    transaction(repository.db, () => {
+      write();
+      repository.touch();
+    });
   } catch (error) {
     console.warn('[Analytics] Could not persist analytics:', error.message);
-    try {
-      if (fs.existsSync(temporaryPath)) fs.unlinkSync(temporaryPath);
-    } catch {
-      // Best-effort cleanup; the original persistence error was already logged.
-    }
   }
 }
 
-function increment(map, key, amount = 1) {
-  const safeKey = String(key || 'unknown');
-  map[safeKey] = (map[safeKey] || 0) + amount;
-}
+const increment = (scope, name, amount) => repository.increment(scope, name, amount);
+const addRecentEvent = (type, details) =>
+  repository.addEvent({ at: new Date().toISOString(), type, ...details });
+const wholeNumber = (value) => Math.max(0, Math.round(value || 0));
+const cookieMode = (useCookies) => (useCookies ? 'withCookies' : 'withoutCookies');
 
-function addRecentEvent(type, details = {}) {
-  analytics.recentEvents.push({ at: new Date().toISOString(), type, ...details });
-  if (analytics.recentEvents.length > RECENT_EVENT_LIMIT) {
-    analytics.recentEvents.splice(0, analytics.recentEvents.length - RECENT_EVENT_LIMIT);
-  }
-}
-
-function updateCounter(counter, { success, durationMs = 0, bytes = 0, classification }) {
-  counter.attempts++;
-  counter.totalDurationMs += Math.max(0, Math.round(durationMs));
-  counter.totalBytes += Math.max(0, Math.round(bytes));
-  if (success) counter.successes++;
-  else {
-    counter.failures++;
-    increment(counter.errors, classification || 'unknown');
-  }
+function addAttempt(key, { name, success, durationMs, bytes, classification }) {
+  repository.addAttempts(key, {
+    name,
+    attempts: 1,
+    successes: success ? 1 : 0,
+    failures: success ? 0 : 1,
+    totalDurationMs: wholeNumber(durationMs),
+    totalBytes: wholeNumber(bytes),
+    errors: success ? {} : { [classification || 'unknown']: 1 }
+  });
 }
 
 function recordPlayRequest({ type }) {
-  analytics.totals.playRequests++;
-  if (type === 'url') analytics.totals.urlRequests++;
-  else analytics.totals.searchRequests++;
-  saveAnalytics();
+  record(() => {
+    increment('totals', 'playRequests');
+    increment('totals', type === 'url' ? 'urlRequests' : 'searchRequests');
+  });
 }
 
 function recordCacheHit({ source }) {
-  analytics.totals.cacheHits++;
-  increment(analytics.cacheHitsBySource, source);
-  addRecentEvent('cache-hit', { source: source || 'unknown' });
-  saveAnalytics();
+  record(() => {
+    increment('totals', 'cacheHits');
+    increment('cacheHitsBySource', source);
+    addRecentEvent('cache-hit', { source: source || 'unknown' });
+  });
 }
 
 function recordPlayOutcome({ outcome, source, reason, durationMs }) {
-  if (outcome === 'success') {
-    analytics.totals.playRequestSuccesses++;
-    increment(analytics.playOutcomesBySource, source);
-  } else if (outcome === 'delegated') {
-    analytics.totals.playRequestDelegated++;
-  } else if (outcome === 'cancelled') {
-    analytics.totals.playRequestCancelled++;
-  } else {
-    analytics.totals.playRequestFailures++;
-    increment(analytics.playFailuresByReason, reason);
-  }
-  addRecentEvent('play-request-outcome', {
-    outcome,
-    ...(source ? { source } : {}),
-    ...(reason ? { reason } : {}),
-    durationMs: Math.max(0, Math.round(durationMs || 0))
+  record(() => {
+    if (outcome === 'success') {
+      increment('totals', 'playRequestSuccesses');
+      increment('playOutcomesBySource', source);
+    } else if (outcome === 'delegated') {
+      increment('totals', 'playRequestDelegated');
+    } else if (outcome === 'cancelled') {
+      increment('totals', 'playRequestCancelled');
+    } else {
+      increment('totals', 'playRequestFailures');
+      increment('playFailuresByReason', reason);
+    }
+    addRecentEvent('play-request-outcome', {
+      outcome,
+      ...(source ? { source } : {}),
+      ...(reason ? { reason } : {}),
+      durationMs: wholeNumber(durationMs)
+    });
   });
-  saveAnalytics();
 }
 
 function recordMetadataAttempt({ useCookies, success, durationMs, classification }) {
-  const mode = useCookies ? 'withCookies' : 'withoutCookies';
-  updateCounter(analytics.metadata.attempts[mode], {
-    success,
-    durationMs,
-    classification
+  record(() => {
+    addAttempt(
+      { pipeline: 'metadata', cookieMode: cookieMode(useCookies), strategy: '' },
+      { success, durationMs, classification }
+    );
+    addRecentEvent('metadata-attempt', {
+      cookieMode: useCookies ? 'with-cookies' : 'without-cookies',
+      success,
+      durationMs: Math.round(durationMs),
+      ...(classification ? { classification } : {})
+    });
   });
-  addRecentEvent('metadata-attempt', {
-    cookieMode: useCookies ? 'with-cookies' : 'without-cookies',
-    success,
-    durationMs: Math.round(durationMs),
-    ...(classification ? { classification } : {})
-  });
-  saveAnalytics();
 }
 
 function recordMetadataPipeline({ success, durationMs, usedCookieFallback, classification }) {
-  analytics.metadata.pipelines++;
-  analytics.metadata.totalDurationMs += Math.max(0, Math.round(durationMs));
-  if (success) analytics.metadata.successes++;
-  else analytics.metadata.failures++;
-  if (usedCookieFallback) analytics.metadata.cookieFallbacks++;
-  addRecentEvent('metadata-pipeline', {
-    success,
-    durationMs: Math.round(durationMs),
-    usedCookieFallback: Boolean(usedCookieFallback),
-    ...(classification ? { classification } : {})
+  record(() => {
+    increment('metadata', 'pipelines');
+    increment('metadata', 'totalDurationMs', wholeNumber(durationMs));
+    increment('metadata', success ? 'successes' : 'failures');
+    if (usedCookieFallback) increment('metadata', 'cookieFallbacks');
+    addRecentEvent('metadata-pipeline', {
+      success,
+      durationMs: Math.round(durationMs),
+      usedCookieFallback: Boolean(usedCookieFallback),
+      ...(classification ? { classification } : {})
+    });
   });
-  saveAnalytics();
-}
-
-function downloadCounter(useCookies, strategyKey, strategyName) {
-  const mode = useCookies ? 'withCookies' : 'withoutCookies';
-  const counters = analytics.downloads.attempts[mode];
-  counters[strategyKey] = mergeCounter(counters[strategyKey]);
-  counters[strategyKey].name = strategyName;
-  return counters[strategyKey];
 }
 
 function recordDownloadAttempt({
@@ -260,17 +183,20 @@ function recordDownloadAttempt({
   bytes,
   classification
 }) {
-  const counter = downloadCounter(useCookies, strategyKey, strategyName);
-  updateCounter(counter, { success, durationMs, bytes, classification });
-  addRecentEvent('download-attempt', {
-    cookieMode: useCookies ? 'with-cookies' : 'without-cookies',
-    strategy: strategyKey,
-    success,
-    durationMs: Math.round(durationMs),
-    bytes: Math.max(0, Math.round(bytes || 0)),
-    ...(classification ? { classification } : {})
+  record(() => {
+    addAttempt(
+      { pipeline: 'downloads', cookieMode: cookieMode(useCookies), strategy: strategyKey },
+      { name: strategyName, success, durationMs, bytes, classification }
+    );
+    addRecentEvent('download-attempt', {
+      cookieMode: useCookies ? 'with-cookies' : 'without-cookies',
+      strategy: strategyKey,
+      success,
+      durationMs: Math.round(durationMs),
+      bytes: wholeNumber(bytes),
+      ...(classification ? { classification } : {})
+    });
   });
-  saveAnalytics();
 }
 
 function recordDownloadPipeline({
@@ -280,23 +206,20 @@ function recordDownloadPipeline({
   usedCookieFallback,
   classification
 }) {
-  analytics.downloads.pipelines++;
-  analytics.downloads.totalDurationMs += Math.max(0, Math.round(durationMs));
-  if (success) {
-    analytics.downloads.successes++;
-    if (attemptCount > 1) analytics.downloads.fallbackSuccesses++;
-  } else {
-    analytics.downloads.failures++;
-  }
-  if (usedCookieFallback) analytics.downloads.cookieFallbacks++;
-  addRecentEvent('download-pipeline', {
-    success,
-    durationMs: Math.round(durationMs),
-    attemptCount,
-    usedCookieFallback: Boolean(usedCookieFallback),
-    ...(classification ? { classification } : {})
+  record(() => {
+    increment('downloads', 'pipelines');
+    increment('downloads', 'totalDurationMs', wholeNumber(durationMs));
+    increment('downloads', success ? 'successes' : 'failures');
+    if (success && attemptCount > 1) increment('downloads', 'fallbackSuccesses');
+    if (usedCookieFallback) increment('downloads', 'cookieFallbacks');
+    addRecentEvent('download-pipeline', {
+      success,
+      durationMs: Math.round(durationMs),
+      attemptCount,
+      usedCookieFallback: Boolean(usedCookieFallback),
+      ...(classification ? { classification } : {})
+    });
   });
-  saveAnalytics();
 }
 
 function sourceForTrack(track) {
@@ -304,15 +227,23 @@ function sourceForTrack(track) {
 }
 
 function recordPlaybackStart(session, track) {
-  analytics.totals.tracksStarted++;
-  increment(analytics.playbackBySource, sourceForTrack(track));
-  addRecentEvent('playback-start', {
-    source: sourceForTrack(track),
-    durationSeconds: Number(track?.duration) || null
+  record(() => {
+    increment('totals', 'tracksStarted');
+    increment('playbackBySource', sourceForTrack(track));
+    addRecentEvent('playback-start', {
+      source: sourceForTrack(track),
+      durationSeconds: Number(track?.duration) || null
+    });
   });
-  saveAnalytics();
   session.playbackAnalyticsRecordedGeneration = null;
 }
+
+const PLAYBACK_END_TOTALS = {
+  completed: 'tracksCompleted',
+  skipped: 'tracksSkipped',
+  error: 'playbackErrors',
+  shutdown: 'playbackShutdowns'
+};
 
 function recordPlaybackEnd(session, reason) {
   if (!session?.currentTrack || !session.trackStartedAt) return null;
@@ -327,30 +258,49 @@ function recordPlaybackEnd(session, reason) {
   const expectedMs = Math.max(0, (Number(session.currentTrack.duration) || 0) * 1000);
 
   session.playbackAnalyticsRecordedGeneration = session.playbackGeneration;
-  analytics.totals.totalPlayedMs += Math.round(playedMs);
-  analytics.totals.totalExpectedMs += Math.round(expectedMs);
-  if (reason === 'completed') analytics.totals.tracksCompleted++;
-  else if (reason === 'skipped') analytics.totals.tracksSkipped++;
-  else if (reason === 'error') analytics.totals.playbackErrors++;
-  else if (reason === 'shutdown') analytics.totals.playbackShutdowns++;
-  else analytics.totals.tracksStopped++;
-
-  addRecentEvent('playback-end', {
-    reason,
-    source: sourceForTrack(session.currentTrack),
-    playedMs: Math.round(playedMs),
-    expectedMs: Math.round(expectedMs)
+  record(() => {
+    increment('totals', 'totalPlayedMs', Math.round(playedMs));
+    increment('totals', 'totalExpectedMs', Math.round(expectedMs));
+    increment('totals', PLAYBACK_END_TOTALS[reason] || 'tracksStopped');
+    addRecentEvent('playback-end', {
+      reason,
+      source: sourceForTrack(session.currentTrack),
+      playedMs: Math.round(playedMs),
+      expectedMs: Math.round(expectedMs)
+    });
   });
-  saveAnalytics();
   return { playedMs, expectedMs };
 }
 
 function getAnalyticsSnapshot() {
-  return JSON.parse(JSON.stringify(analytics));
+  const stored = repository.read();
+  const analytics = createEmptyAnalytics();
+  analytics.createdAt = stored.createdAt || analytics.createdAt;
+  analytics.updatedAt = stored.updatedAt || analytics.updatedAt;
+  for (const { scope, name, value } of stored.counters) analytics[scope][name] = value;
+  for (const row of stored.attempts) {
+    const counter = {
+      ...emptyCounter(),
+      ...(row.name ? { name: row.name } : {}),
+      attempts: row.attempts,
+      successes: row.successes,
+      failures: row.failures,
+      totalDurationMs: row.total_duration_ms,
+      totalBytes: row.total_bytes
+    };
+    const modes = analytics[row.pipeline].attempts;
+    if (row.strategy) modes[row.cookie_mode][row.strategy] = counter;
+    else modes[row.cookie_mode] = counter;
+  }
+  for (const row of stored.errors) {
+    const mode = analytics[row.pipeline].attempts[row.cookie_mode];
+    (row.strategy ? mode[row.strategy] : mode).errors[row.classification] = row.count;
+  }
+  analytics.recentEvents = stored.events;
+  return analytics;
 }
 
 module.exports = {
-  analyticsPath,
   recordPlayRequest,
   recordPlayOutcome,
   recordCacheHit,
