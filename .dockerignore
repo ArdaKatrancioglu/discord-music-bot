@@ -9,3 +9,5 @@ data
 .env
 .env.*
 cookies.txt
+
+reports

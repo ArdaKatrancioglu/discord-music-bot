@@ -53,11 +53,8 @@ test('player payload uses a native linked title, lyrics, artwork and two rows', 
   assert.equal(embed.author, undefined);
   assert.equal(embed.title, 'Song');
   assert.equal(embed.url, 'https://www.youtube.com/watch?v=video-id');
-  assert.ok(
-    embed.description.startsWith(
-      '*[Artist](https://www.youtube.com/watch?v=video-id)*\n\n♪ Previous'
-    )
-  );
+  // No artist profile is known, so the name stays plain text.
+  assert.ok(embed.description.startsWith('*Artist*\n\n♪ Previous'));
   assert.doesNotMatch(embed.description, /\\-/);
   assert.match(embed.description, /♪ Previous/);
   assert.match(embed.description, /▶ \*\*Current\*\*/);
@@ -234,6 +231,7 @@ test('resolved tracks display a native linked song title with a separate italic 
   const currentTrack = {
     title: 'Yalan',
     artist: 'Edis',
+    artists: [{ id: 'UCvf4lpnMtoOjv6xOOkg8n6A', name: 'Edis' }],
     videoTitle: 'Edis - Yalan (Official Video)',
     displayTitle: 'Old video display',
     url: 'https://youtube.com/watch?v=bpOSxM0rNPM'
@@ -253,7 +251,11 @@ test('resolved tracks display a native linked song title with a separate italic 
   const embed = payload.embeds[0].toJSON();
   assert.equal(embed.title, 'Yalan');
   assert.equal(embed.url, 'https://youtube.com/watch?v=bpOSxM0rNPM');
-  assert.ok(embed.description.startsWith('*[Edis](https://youtube.com/watch?v=bpOSxM0rNPM)*\n\n'));
+  assert.ok(
+    embed.description.startsWith(
+      '*[Edis](https://music.youtube.com/channel/UCvf4lpnMtoOjv6xOOkg8n6A)*\n\n'
+    )
+  );
   assert.doesNotMatch(embed.title, /\\-|Official Video|Old video display/);
   assert.equal(embed.footer.text, 'Up Next: A documentary - Episode 2');
 });

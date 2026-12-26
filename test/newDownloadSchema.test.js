@@ -31,6 +31,7 @@ test('new download immediately persists normalized metadata and queues the origi
     mock('src/services/spotifyPlaylistService.js', { isSpotifyPlaylistUrl: () => false });
     mock('src/core/youtubeMetadata.js', { extractYouTubeVideoId: () => 'bpOSxM0rNPM', classifyMetadataError: () => 'error', fetchMetadataWithFallback: async () => ({ metadata: {
       title: 'bpOSxM0rNPM', id: 'Artist - Song (Official Video)', realTitle: 'Artist - Song (Official Video)', duration: 20, artist: 'Unverified channel',
+      uploader: 'Label', uploaderId: 'UCquSzziknW9cCHL-V_Zt8Vg', uploaderUrl: 'https://www.youtube.com/channel/UCquSzziknW9cCHL-V_Zt8Vg',
       url: 'https://youtube.com/watch?v=bpOSxM0rNPM'
     } }) });
     const filePath = path.join(path.dirname(process.env.MUSIC_INDEX_PATH), 'music', 'original.webm');
@@ -74,6 +75,9 @@ test('new download immediately persists normalized metadata and queues the origi
       assert.equal(fs.existsSync(process.env.MUSIC_INDEX_PATH), false);
       assert.equal(track.videoTitle, 'Artist - Song (Official Video)');
       assert.equal(track.album, 'Album');
+      assert.equal(track.artist, 'Artist', 'the uploader is stored beside the artist');
+      assert.equal(track.uploader, 'Label');
+      assert.equal(track.uploaderUrl, 'https://www.youtube.com/channel/UCquSzziknW9cCHL-V_Zt8Vg');
       assert.equal(track.filePath, filePath);
     })().catch(error => { console.error(error); process.exitCode = 1; });
   `;

@@ -1,4 +1,4 @@
-const { formatTrackName } = require('../../utils/titleUtils');
+const { formatTrackLinks, formatTrackList } = require('../../utils/discordText');
 const { sessions } = require('../../core/sessionManager');
 const { resolveGuildIdForBoundAwareCommand } = require('../../services/messageContextService');
 
@@ -15,18 +15,12 @@ module.exports = {
       return message.reply('The queue is empty.');
     }
 
-    const now = session.currentTrack ? `Now: **${formatTrackName(session.currentTrack)}**\n` : '';
-    const list = session.queue
-      .slice(0, 15)
-      .map((t, i) => `${i + 1}. ${formatTrackName(t)}`)
-      .join('\n');
-
-    const remaining = session.queue.length - 15;
+    const now = session.currentTrack ? `Now: **${formatTrackLinks(session.currentTrack)}**\n` : '';
+    // Leaves room for the headings and the count of tracks that are not listed.
+    const list = formatTrackList(session.queue.slice(0, 15), Math.max(0, 1900 - now.length));
+    const remaining = session.queue.length - list.shown;
     return message.reply(
-      `${now}${list ? `\n**Up next**\n${list}` : ''}${remaining > 0 ? `\n+${remaining} more` : ''}`.slice(
-        0,
-        1950
-      )
+      `${now}${list.text ? `\n**Up next**\n${list.text}` : ''}${remaining > 0 ? `\n+${remaining} more` : ''}`
     );
   }
 };

@@ -3,8 +3,21 @@ const { MessageFlags } = require('discord.js');
 const REQUEST_TIMEOUT_MS = 8000;
 const MAX_SLEEP_MS = 30000;
 const MIN_REQUEST_GAP_MS = 250;
-const LYRICS_SEARCH_VERSION = 2;
-const { getTrackFromCache, getTrackLyrics, updateTrackLyrics } = require('../core/musicIndex');
+const LYRICS_SEARCH_VERSION = 3;
+const {
+  getArtistDirectory,
+  getTrackFromCache,
+  getTrackLyrics,
+  updateTrackLyrics
+} = require('../core/musicIndex');
+const { analyzeTrackIdentity, parseTrackIdentity } = require('../core/trackIdentity');
+const {
+  assessCandidate,
+  buildSearchQueries,
+  isSynced,
+  scoreCandidate,
+  selectBestResult
+} = require('../core/lyricsMatching');
 const { parseLrc } = require('../core/ttml');
 const { NOOP_TRACE, describeError } = require('./perfService');
 
@@ -88,156 +101,21 @@ function normalize(value) {
     .trim();
 }
 
-function parseTrackIdentity(track) {
-  let title = String(track?.title || '').trim();
-  const explicitArtist = String(track?.artist || '').trim();
-  if (track?.videoTitle !== undefined && explicitArtist) {
-    return {
-      title,
-      artist: explicitArtist,
-      album: String(track?.album || '').trim(),
-      duration: Number(track?.duration) || null
-    };
-  }
-  let artist = String(explicitArtist)
-    .replace(/\s+-\s+Topic$/i, '')
-    .trim();
-
-  const parts = title.split(/\s+[-–—]\s+/);
-  if (parts.length > 1) {
-    const inferredArtist = parts[0].trim();
-    const normalizedArtist = normalize(artist).replace(/\s/g, '');
-    const normalizedInferredArtist = normalize(inferredArtist).replace(/\s/g, '');
-    if (
-      !explicitArtist ||
-      normalizedArtist.includes(normalizedInferredArtist) ||
-      normalizedInferredArtist.includes(normalizedArtist)
-    ) {
-      artist = parts.shift().trim();
-    }
-    if (normalize(artist) === normalize(parts[0])) parts.shift();
-    title = parts.join(' - ').trim() || title;
-  }
-
-  title = title
-    .replace(
-      /\s*[|｜]\s*(?:(?:official\s*)?(?:music\s*)?(?:video|audio|lyrics?|visuali[sz]er)|hq|hd|4k).*$/i,
-      ' '
-    )
-    .replace(
-      /\s+[-–—]\s*(?:(?:official\s*)?(?:music\s*)?(?:video|audio|lyrics?|visuali[sz]er)|hq|hd|4k).*$/i,
-      ' '
-    )
-    .replace(
-      /\s*[([][^\])]*(official\s*)?(music\s*)?(video|audio|lyrics?|visuali[sz]er|hq|hd|4k)[^\])]*[)\]]\s*/gi,
-      ' '
-    )
-    .replace(/\s+/g, ' ')
-    .trim();
-
-  return {
-    title,
-    artist,
-    album: String(track?.album || '').trim(),
-    duration: Number(track?.duration) || null
-  };
+// Tells apart why a track has no synchronized lyrics, from the assessed results of all searches.
+function classifyMissingLyrics(attempts, plainMatch) {
+  if (plainMatch) return 'plain-lyrics-only';
+  const candidates = attempts.flatMap((attempt) => attempt.candidates);
+  if (!candidates.length) return 'no-search-results';
+  if (candidates.some(({ rejection }) => ['instrumental', 'no-lyrics'].includes(rejection)))
+    return 'lyrics-unavailable';
+  return 'no-compatible-candidate';
 }
 
-function tokenSimilarity(left, right) {
-  const a = new Set(normalize(left).split(' ').filter(Boolean));
-  const b = new Set(normalize(right).split(' ').filter(Boolean));
-  if (!a.size || !b.size) return 0;
-  let intersection = 0;
-  for (const token of a) if (b.has(token)) intersection++;
-  return intersection / new Set([...a, ...b]).size;
-}
-
-function getScoreDetails(result, identity) {
-  const titleScore = tokenSimilarity(result.trackName, identity.title) * 60;
-  const artistScore = identity.artist
-    ? tokenSimilarity(result.artistName, identity.artist) * 35
-    : 0;
-  const albumScore = identity.album ? tokenSimilarity(result.albumName, identity.album) * 10 : 0;
-  let durationScore = 0;
-  let durationDifference = null;
-
-  if (identity.duration && Number.isFinite(Number(result.duration))) {
-    durationDifference = Math.abs(Number(result.duration) - identity.duration);
-    if (durationDifference <= 3) durationScore = 55;
-    else if (durationDifference <= 8) durationScore = 30;
-    else if (durationDifference <= 15) durationScore = 10;
-    else durationScore = -Math.min(40, durationDifference);
-  }
-
-  return {
-    titleScore,
-    artistScore,
-    albumScore,
-    durationScore,
-    durationDifference,
-    total: titleScore + artistScore + albumScore + durationScore
-  };
-}
-
-function scoreResult(result, identity) {
-  return getScoreDetails(result, identity).total;
-}
-
-function logSearchResults(results, identity) {
-  if (!Array.isArray(results)) {
-    console.warn('[Lyrics] Malformed LRCLIB response: expected an array.', {
-      receivedType: typeof results
-    });
-    return;
-  }
-
-  debugLog(`[Lyrics] LRCLIB returned ${results.length} candidate(s).`);
-  results.forEach((result, index) => {
-    const details = getScoreDetails(result || {}, identity);
-    debugLog(`[Lyrics] Candidate #${index + 1}`, {
-      id: result?.id ?? null,
-      trackName: result?.trackName ?? null,
-      artistName: result?.artistName ?? null,
-      albumName: result?.albumName ?? null,
-      duration: result?.duration ?? null,
-      durationDifference:
-        details.durationDifference === null ? null : Number(details.durationDifference.toFixed(2)),
-      hasSyncedLyrics: Boolean(result?.syncedLyrics?.trim()),
-      hasPlainLyrics: Boolean(result?.plainLyrics?.trim()),
-      score: Number(details.total.toFixed(2)),
-      scoreBreakdown: {
-        title: Number(details.titleScore.toFixed(2)),
-        artist: Number(details.artistScore.toFixed(2)),
-        album: Number(details.albumScore.toFixed(2)),
-        duration: Number(details.durationScore.toFixed(2))
-      }
-    });
-  });
-}
-
-function selectBestResult(results, identity) {
-  if (!Array.isArray(results)) return null;
-  return (
-    results
-      .filter((result) => {
-        if (!result || (!result.syncedLyrics?.trim() && !result.plainLyrics?.trim())) return false;
-        if (tokenSimilarity(result.trackName, identity.title) < 0.65) return false;
-        if (identity.artist && tokenSimilarity(result.artistName, identity.artist) < 0.4)
-          return false;
-        // LRCLIB timing belongs to the playable recording, not necessarily its album counterpart.
-        const difference = getScoreDetails(result, identity).durationDifference;
-        if (difference !== null && difference > 8) return false;
-        const lines = parseLrc(result.syncedLyrics);
-        if (identity.duration && lines.some((line) => line.timestamp > identity.duration + 1))
-          return false;
-        return true;
-      })
-      .sort(
-        (a, b) =>
-          scoreResult(b, identity) - scoreResult(a, identity) ||
-          Number(Boolean(b.syncedLyrics?.trim())) - Number(Boolean(a.syncedLyrics?.trim()))
-      )[0] || null
-  );
+function classifyApiError(error) {
+  if (error?.httpStatus === 429) return 'rate-limited';
+  if (error?.httpStatus) return 'http-error';
+  if (error?.name === 'TimeoutError') return 'timeout';
+  return error instanceof SyntaxError ? 'invalid-response' : 'network-error';
 }
 
 function cacheKey(identity) {
@@ -263,7 +141,14 @@ function writePersistentLyrics(libraryTrack, result) {
 async function fetchSyncedLyrics(track, signal, trace = NOOP_TRACE) {
   const endCacheLookup = trace.start('lyrics_cache_lookup');
   const persistent = readPersistentLyrics(track);
-  const identity = parseTrackIdentity(persistent.libraryTrack || track);
+  if (persistent.hit) {
+    endCacheLookup({ cache: 'hit', source: 'library' });
+    return persistent.lines;
+  }
+  const { identity, alternatives } = analyzeTrackIdentity(
+    persistent.libraryTrack || track,
+    getArtistDirectory()
+  );
   const key = `${track?.id || ''}|${cacheKey(identity)}`;
   const attempts = [];
   debugLog('[Lyrics] Track metadata resolved for search:', {
@@ -277,10 +162,6 @@ async function fetchSyncedLyrics(track, signal, trace = NOOP_TRACE) {
     cacheKey: key
   });
 
-  if (persistent.hit) {
-    endCacheLookup({ cache: 'hit', source: 'library' });
-    return persistent.lines;
-  }
   const cached = lyricsCache.get(key);
   // Missing/corrupt stored lyrics must refetch even after an earlier successful lookup.
   if (!persistent.libraryTrack && cached && Date.now() - cached.at < 60000) {
@@ -293,7 +174,14 @@ async function fetchSyncedLyrics(track, signal, trace = NOOP_TRACE) {
   }
   endCacheLookup({ cache: 'miss' });
   // Without a title no search result could be matched to the track.
-  if (!normalize(identity.title)) return null;
+  if (!normalize(identity.title)) {
+    console.warn('[Lyrics Diagnostics] No song title could be derived; nothing was searched.', {
+      sourceTrack: trackLabel(track),
+      failure: 'identity-not-parsed',
+      searchVersion: LYRICS_SEARCH_VERSION
+    });
+    return null;
+  }
 
   let searchCount = 0;
   const search = async (searchIdentity, label) => {
@@ -339,17 +227,23 @@ async function fetchSyncedLyrics(track, signal, trace = NOOP_TRACE) {
         signal,
         trace.start('lyrics_queue_wait', details)
       );
-      if (!response.ok) throw new Error(`LRCLIB returned HTTP ${response.status}`);
+      if (!response.ok)
+        throw Object.assign(new Error(`LRCLIB returned HTTP ${response.status}`), {
+          httpStatus: response.status
+        });
       responseBody = await response.json();
       endRequest({ http: response.status });
     } catch (error) {
       endRequest({ ...describeError(error), http: response?.status });
+      // The caller reports how far the search got; errors are never cached as missing lyrics.
+      if (error && typeof error === 'object') error.lyricsAttempts = attempts;
       throw error;
     }
     const candidates = [];
     if (Array.isArray(responseBody)) {
-      for (const candidate of responseBody.slice(0, 10)) {
-        const scores = getScoreDetails(candidate || {}, identity);
+      // LRCLIB returns at most 20 results, all of which are considered for selection.
+      for (const candidate of responseBody) {
+        const { rejection, score: scores } = assessCandidate(candidate, identity, alternatives);
         candidates.push({
           id: candidate?.id ?? null,
           trackName: candidate?.trackName ?? null,
@@ -359,9 +253,14 @@ async function fetchSyncedLyrics(track, signal, trace = NOOP_TRACE) {
           durationDifference: scores.durationDifference,
           hasSyncedLyrics: Boolean(candidate?.syncedLyrics?.trim()),
           hasPlainLyrics: Boolean(candidate?.plainLyrics?.trim()),
-          score: Number(scores.total.toFixed(2))
+          score: Number(scores.total.toFixed(2)),
+          rejection
         });
       }
+    } else {
+      console.warn('[Lyrics] Malformed LRCLIB response: expected an array.', {
+        receivedType: typeof responseBody
+      });
     }
     attempts.push({
       label,
@@ -374,28 +273,30 @@ async function fetchSyncedLyrics(track, signal, trace = NOOP_TRACE) {
     return responseBody;
   };
 
-  let body = await search(identity, 'metadata');
-  if (!selectBestResult(body, identity) && identity.artist) {
-    const fallbackQuery = `${identity.artist} - ${identity.title}`;
-    debugLog('[Lyrics] Metadata search returned no synced candidate; trying keyword fallback.', {
-      fallbackQuery
-    });
-    body = await search({ query: fallbackQuery }, 'keyword fallback');
-  }
-  if (!selectBestResult(body, identity)) {
-    body = await search({ title: identity.title }, 'title-only fallback');
+  let match = null;
+  let body = null;
+  let searchesAfterPlainMatch = 1;
+  for (const { label, ...query } of buildSearchQueries(identity, alternatives)) {
+    // A result that failed only on version, duration or text already confirmed this reading.
+    const confirmed = attempts.some((attempt) =>
+      attempt.candidates.some(
+        ({ rejection }) => !['title', 'artist', 'malformed'].includes(rejection)
+      )
+    );
+    if (label === 'alternative reading' && confirmed) continue;
+    if (match && searchesAfterPlainMatch-- <= 0) break;
+    body = await search(query, label);
+    const found = selectBestResult(body, identity, alternatives);
+    if (found && (!match || isSynced(found))) match = found;
+    if (isSynced(match)) break;
   }
 
-  logSearchResults(body, identity);
-  const match = selectBestResult(body, identity);
   const lines = match ? parseLrc(match.syncedLyrics) : [];
 
-  if (!match) {
-    const plainOnlyCount = Array.isArray(body)
-      ? body.filter((item) => item?.plainLyrics?.trim() && !item?.syncedLyrics?.trim()).length
-      : 0;
+  if (!lines.length) {
     console.warn('[Lyrics Diagnostics] No candidate with synced lyrics was selected.', {
       sourceTrack: trackLabel(track),
+      failure: classifyMissingLyrics(attempts, match),
       rawMetadata: {
         title: track?.title || null,
         displayTitle: track?.displayTitle || null,
@@ -406,26 +307,16 @@ async function fetchSyncedLyrics(track, signal, trace = NOOP_TRACE) {
         url: track?.url || null
       },
       parsedIdentity: identity,
+      alternativeReadings: alternatives,
       cacheKey: key,
       searchVersion: LYRICS_SEARCH_VERSION,
-      attempts,
+      attempts: attempts.map((attempt) => ({
+        ...attempt,
+        candidates: attempt.candidates.slice(0, 10)
+      })),
       finalResultCount: Array.isArray(body) ? body.length : null,
-      plainLyricsOnlyCandidates: plainOnlyCount,
-      reason:
-        Array.isArray(body) && body.length === 0
-          ? 'all searches returned zero results'
-          : 'no result contained syncedLyrics'
+      selectedPlainLyricsId: match?.id ?? null
     });
-  } else if (!lines.length) {
-    console.warn(
-      '[Lyrics] Selected candidate had syncedLyrics, but no valid LRC lines were parsed.',
-      {
-        selectedId: match.id ?? null,
-        trackName: match.trackName,
-        artistName: match.artistName,
-        duration: match.duration
-      }
-    );
   } else {
     debugLog('[Lyrics] Selected LRCLIB candidate:', {
       id: match.id ?? null,
@@ -433,7 +324,7 @@ async function fetchSyncedLyrics(track, signal, trace = NOOP_TRACE) {
       artistName: match.artistName,
       albumName: match.albumName,
       duration: match.duration,
-      score: Number(scoreResult(match, identity).toFixed(2)),
+      score: Number(scoreCandidate(match, identity).total.toFixed(2)),
       parsedLines: lines.length,
       firstTimestamp: formatSeconds(lines[0].timestamp),
       lastTimestamp: formatSeconds(lines.at(-1).timestamp)
@@ -567,6 +458,13 @@ async function runLyricsWorker(
         url: track?.url || null
       },
       parsedIdentity: parseTrackIdentity(track),
+      failure: 'api-error',
+      apiError: classifyApiError(error),
+      attempts: error?.lyricsAttempts?.map(({ label, httpStatus, resultCount }) => ({
+        label,
+        httpStatus,
+        resultCount
+      })),
       errorName: error?.name,
       errorMessage: error?.message,
       errorCause: error?.cause?.message || null

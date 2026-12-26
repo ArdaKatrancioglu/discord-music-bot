@@ -4,6 +4,7 @@ const { parseCachedMp3Filename } = require('../utils/titleUtils');
 const { getDatabase } = require('../database/store');
 const { TrackRepository } = require('../database/trackRepository');
 const { LyricsRepository } = require('../database/lyricsRepository');
+const { createArtistDirectory } = require('./trackIdentity');
 const {
   databasePath,
   resolveIndexPath,
@@ -40,11 +41,13 @@ const dataVersion = database.prepare('PRAGMA data_version');
 // data_version only reports commits from other connections; own writes refresh their record.
 let snapshot = null;
 let snapshotVersion;
+let artistDirectory = null;
 function allTracks() {
   const version = dataVersion.get().data_version;
   if (!snapshot || version !== snapshotVersion) {
     snapshot = new Map(tracks.entries().map(({ key, track }) => [key, track]));
     snapshotVersion = version;
+    artistDirectory = null;
   }
   return [...snapshot.values()];
 }
@@ -52,6 +55,7 @@ function allTracks() {
 function refreshSnapshot(key) {
   const track = tracks.findByKey(key);
   snapshot?.set(key, track);
+  artistDirectory = null;
   return track;
 }
 
@@ -98,6 +102,13 @@ function getTrackFromCache({ id, titleSan }) {
 
 function addTrackToCache(track) {
   return { ...refreshSnapshot(tracks.save(track)) };
+}
+
+// The library's own artist names, which show which half of an unknown video title is the artist.
+function getArtistDirectory() {
+  const library = allTracks();
+  artistDirectory ||= createArtistDirectory(library.flatMap((track) => track.artists || []));
+  return artistDirectory;
 }
 
 // Parsed lyrics of a library track, or null when there are none or they cannot be read.
@@ -147,6 +158,7 @@ console.log(`[Init] Library: ${tracks.count()} track(s)`);
 module.exports = {
   indexPath,
   musicDir,
+  getArtistDirectory,
   getTrackFromCache,
   getTrackLyrics,
   addTrackToCache,

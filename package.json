@@ -17,7 +17,9 @@
     "migrate:library": "node scripts/migrate-library.js",
     "prepare:library": "node scripts/prepare-library.js",
     "rebuild:search": "node scripts/rebuild-search.js",
-    "migrate:layout": "node scripts/migrate-layout.js"
+    "migrate:layout": "node scripts/migrate-layout.js",
+    "regression:lyrics": "node scripts/lyrics-regression.js",
+    "check:lyrics-live": "node scripts/lyrics-live-check.js"
   },
   "keywords": [],
   "author": "",

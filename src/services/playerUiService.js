@@ -17,6 +17,7 @@ const {
   formatTrackName: formatDisplayName,
   getTrackTitle
 } = require('../utils/titleUtils');
+const { escapeMarkdown, formatArtists } = require('../utils/discordText');
 
 const PLAYER_CUSTOM_ID_PREFIX = 'music-player:';
 const PROGRESS_SEGMENTS = 20;
@@ -26,7 +27,7 @@ const PLAYER_UPDATE_WHEN_NOT_LAST_MS = 10000;
 // case (every character escaped) below both.
 const MAX_TITLE_LENGTH = 256;
 const MAX_ARTIST_LENGTH = 256;
-const MAX_ARTIST_LINK_LENGTH = 512;
+const MAX_LINKED_ARTIST_LENGTH = 1024;
 const MAX_LYRIC_LINE_LENGTH = 400;
 const MAX_PLAIN_LYRICS_LENGTH = 2600;
 const MAX_FOOTER_LENGTH = 1024;
@@ -77,10 +78,6 @@ function buildProgressBar(position, duration, segments = PROGRESS_SEGMENTS) {
   );
   const durationLabel = safeDuration ? formatDuration(safeDuration) : '--:--';
   return `${formatDuration(safePosition)}  ${bar}  ${durationLabel}`;
-}
-
-function escapeMarkdown(value) {
-  return String(value || '').replace(/([\\`*_{}[\]<>|~])/g, '\\$1');
 }
 
 function getDisplayIdentity(track) {
@@ -200,11 +197,10 @@ function buildPlayerPayload(session, { stopped = false } = {}) {
     const description = [];
     const artist = truncate(cleanText(identity.artist), MAX_ARTIST_LENGTH);
     if (artist) {
-      const label = escapeMarkdown(artist);
-      // Keep the artist secondary to the song title while preserving its link.
-      const linkUrl = url?.replace(/\(/g, '%28').replace(/\)/g, '%29');
-      const linked = linkUrl && linkUrl.length <= MAX_ARTIST_LINK_LENGTH;
-      description.push(linked ? `*[${label}](${linkUrl})*` : `*${label}*`);
+      // Keep the artist secondary to the song title. Only real profiles are linked; the video
+      // itself is already linked by the title.
+      const label = formatArtists(track, { text: artist, maxLength: MAX_LINKED_ARTIST_LENGTH });
+      description.push(`*${label}*`);
     }
 
     const upNext = getUpNextTrack(session);

@@ -5,7 +5,7 @@ const { clearIdleDisconnectTimer } = require('../core/sessionManager');
 const { stopLyricsWorker, wakeLyricsWorker } = require('./lyricsService');
 const { recordPlaybackEnd } = require('./analyticsService');
 const { cancelQueuedTraces } = require('./perfService');
-const { formatTrackName } = require('../utils/titleUtils');
+const { formatTrackLinks } = require('../utils/discordText');
 
 function pauseSession(session) {
   clearIdleDisconnectTimer(session);
@@ -78,7 +78,7 @@ function stopSession(session) {
 function skipSession(session) {
   if (!session.currentTrack) return null;
 
-  const skippedTitle = formatTrackName(session.currentTrack);
+  const skippedTitle = formatTrackLinks(session.currentTrack);
   recordPlaybackEnd(session, 'skipped');
   clearIdleDisconnectTimer(session);
   stopLyricsWorker(session);

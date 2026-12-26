@@ -1,7 +1,8 @@
 // playService.js
 
 const { performance } = require('perf_hooks');
-const { sanitizeTitle, formatTrackName } = require('../utils/titleUtils');
+const { sanitizeTitle } = require('../utils/titleUtils');
+const { formatTrackLinks } = require('../utils/discordText');
 const {
   getTrackFromCache,
   addTrackToCache,
@@ -35,10 +36,21 @@ const repeatedQueries = new RepeatedQueryTracker();
 const { getDatabase } = require('../database/store');
 const { MusicMetadataRepository } = require('../database/musicMetadataRepository');
 const { normalizeTrack } = require('../core/trackModel');
+const { uploaderProfileUrl } = require('../core/profileLinks');
 const { YouTubeMusicResolver, applyMusicMetadata } = require('../core/youtubeMusicMetadata');
 const musicResolver = new YouTubeMusicResolver({
   cache: new MusicMetadataRepository(getDatabase())
 });
+
+// The channel that uploaded the video, kept apart from the track's artists.
+function uploaderFields(meta) {
+  if (!meta?.uploader || !uploaderProfileUrl(meta)) return {};
+  return {
+    uploader: meta.uploader,
+    uploaderId: meta.uploaderId || null,
+    uploaderUrl: uploaderProfileUrl(meta)
+  };
+}
 
 async function handlePlayRequest(client, message, query, { receivedAt } = {}) {
   const trace = createTrace({ receivedAt });
@@ -88,7 +100,7 @@ async function processPlayRequest(client, message, query, trace) {
   async function finishStatus(startedImmediately, track) {
     try {
       if (startedImmediately) await statusMessage?.delete?.();
-      else await respond(`Added to queue · ${formatTrackName(track)}`);
+      else await respond(`Added to queue · ${formatTrackLinks(track)}`);
     } catch (error) {
       console.warn('[Play] Could not update status message:', error?.message);
     }
@@ -150,12 +162,17 @@ async function processPlayRequest(client, message, query, trace) {
     if (!meta) trace.skip(['external_search', 'metadata'], 'cache-hit');
     trace.skip(['audio_ready', 'music_enrichment'], 'cache-hit');
     trace.skip('index_sync', 'cache-hit', { phase: 'new-track' });
-    if (!cached.duration && meta?.duration) {
-      cached.duration = meta.duration;
+    // Fills in what older records lack, only when yt-dlp already had to run for this request.
+    const missing = {
+      ...(!cached.duration && meta?.duration ? { duration: meta.duration } : {}),
+      ...(cached.uploaderUrl ? {} : uploaderFields(meta))
+    };
+    if (Object.keys(missing).length) {
+      Object.assign(cached, missing);
       try {
         trace.measure('library_persist', () => addTrackToCache(cached));
       } catch (error) {
-        console.warn('[Library] Could not save track duration:', {
+        console.warn('[Library] Could not complete track metadata:', {
           trackId: cached.id,
           errorMessage: error?.message
         });
@@ -376,7 +393,8 @@ async function processPlayRequest(client, message, query, trace) {
       url,
       duration: meta.duration || null,
       displayTitle: meta.realTitle || title,
-      thumbnail: meta.thumbnail || null
+      thumbnail: meta.thumbnail || null,
+      ...uploaderFields(meta)
     });
     libraryTrack = applyMusicMetadata(
       libraryTrack,

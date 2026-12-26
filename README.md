@@ -387,7 +387,7 @@ sibling `music/` directory and derived data in `cache/`. Docker mounts
   "id": "bpOSxM0rNPM",
   "title": "Do I Wanna Know?",
   "artist": "Arctic Monkeys",
-  "artists": [{ "id": "artist-channel-id", "name": "Arctic Monkeys" }],
+  "artists": [{ "id": "UC-KTRBl9_6AX10-Y7IKwKdw", "name": "Arctic Monkeys" }],
   "album": "AM",
   "year": 2013,
   "videoTitle": "Arctic Monkeys - Do I Wanna Know? (Official Video)",
@@ -410,6 +410,18 @@ identity. Legacy filename-only records cannot recover punctuation or an exact vi
 title that was never saved. Existing malformed legacy IDs are preserved rather than
 silently changing their identities; the filename parser now correctly reads exactly
 11 ID characters for new records.
+
+### Artist and channel links
+
+Artist names in the player panel, queue lists and status messages link to their YouTube Music
+profile, each artist separately. Links are derived from the channel IDs already stored in
+`track_artists`, so the existing library needs no migration and playback makes no extra
+request. Only valid `UC…` channel IDs and trusted provider URLs are used; without one the name
+stays plain text. Embed footers cannot contain links.
+
+The uploader of a video (`uploader`, `uploaderId`, `uploaderUrl`) is stored separately for new
+downloads and is never treated as the artist. Older records gain it when `yt-dlp` next runs
+for them anyway.
 
 ### Metadata enrichment
 
@@ -455,6 +467,19 @@ line ends from the next distinct timestamp or available recording duration, and
 untimed paragraphs for plain lyrics. Real structured word times can be stored as
 spans; line-only LRCLIB results never receive invented word times. The parser supports
 this generated TTML subset, not arbitrary TTML styling or parent-relative timing.
+
+`src/core/trackIdentity.js` derives the searched title and artist by comparing the stored
+metadata with the original video title. `src/core/lyricsMatching.js` plans at most six
+progressively broader searches and stops at the first reliable synchronized result. Remixes,
+live, acoustic, slowed and similar versions never receive the lyrics of another version.
+Diagnostics report `failure` as `identity-not-parsed`, `no-search-results`,
+`no-compatible-candidate` (with each rejection), `lyrics-unavailable`, `plain-lyrics-only` or
+`api-error`.
+
+```sh
+npm run regression:lyrics -- --out report.json --failures  # offline, 690 annotated records
+npm run check:lyrics-live -- --limit 10                    # optional, queries LRCLIB
+```
 
 Lyrics consumers parse stored TTML to runtime arrays. Missing or corrupt lyrics trigger
 a new LRCLIB lookup with clean title, artist, album and playable duration. Plain lyrics

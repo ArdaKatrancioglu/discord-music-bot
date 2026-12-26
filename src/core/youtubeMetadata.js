@@ -5,6 +5,7 @@ const { performance } = require('perf_hooks');
 const { ytDlpPath } = require('./binaries');
 const { observeYtDlp } = require('./ytDlpTiming');
 const { NOOP_TRACE } = require('../services/perfService');
+const { isChannelId } = require('./profileLinks');
 
 function hasCookiesFile() {
   const cookiesPath = path.join(process.cwd(), 'cookies.txt');
@@ -125,6 +126,9 @@ function fetchMetadata(
           realTitle: json.title,
           artist: json.artist || json.creator || null,
           uploader: json.uploader || json.channel || null,
+          // uploader_id is a handle nowadays; only channel_id identifies the channel.
+          uploaderId: isChannelId(json.channel_id) ? json.channel_id : null,
+          uploaderUrl: json.channel_url || json.uploader_url || null,
           album: json.album || null,
           thumbnail: json.thumbnail || null
         });

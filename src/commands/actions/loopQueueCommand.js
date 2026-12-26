@@ -1,4 +1,4 @@
-const { formatTrackName } = require('../../utils/titleUtils');
+const { formatTrackList } = require('../../utils/discordText');
 const { sessions } = require('../../core/sessionManager');
 const { resolveGuildIdForBoundAwareCommand } = require('../../services/messageContextService');
 
@@ -17,13 +17,10 @@ module.exports = {
       return message.reply('Repeat is off.');
     }
 
-    const list = session.loopQueue
-      .slice(0, 15)
-      .map((track, index) => `${index + 1}. ${formatTrackName(track)}`)
-      .join('\n');
-    const remaining = session.loopQueue.length - 15;
+    const list = formatTrackList(session.loopQueue.slice(0, 15), 1900);
+    const remaining = session.loopQueue.length - list.shown;
     return message.reply(
-      (`**Repeat queue**\n${list}` + (remaining > 0 ? `\n+${remaining} more` : '')).slice(0, 1950)
+      `**Repeat queue**\n${list.text}${remaining > 0 ? `\n+${remaining} more` : ''}`
     );
   }
 };
