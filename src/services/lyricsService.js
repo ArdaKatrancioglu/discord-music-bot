@@ -4,8 +4,7 @@ const REQUEST_TIMEOUT_MS = 8000;
 const MAX_SLEEP_MS = 30000;
 const MIN_REQUEST_GAP_MS = 250;
 const LYRICS_SEARCH_VERSION = 2;
-const { getTrackFromCache, updateTrackLyrics, indexPath } = require('../core/musicIndex');
-const { readLyrics } = require('../core/lyricsStore');
+const { getTrackFromCache, getTrackLyrics, updateTrackLyrics } = require('../core/musicIndex');
 const { parseLrc } = require('../core/ttml');
 const { NOOP_TRACE, describeError } = require('./perfService');
 
@@ -251,14 +250,14 @@ function cacheKey(identity) {
 
 function readPersistentLyrics(track) {
   const libraryTrack = getTrackFromCache({ id: track?.id, titleSan: track?.titleSan });
-  const parsed = readLyrics(indexPath, libraryTrack?.lyrics);
+  const parsed = getTrackLyrics(libraryTrack);
   if (parsed) return { hit: true, lines: parsed.lines.length ? parsed.lines : null, libraryTrack };
-  if (libraryTrack?.lyrics) updateTrackLyrics(libraryTrack.id, null);
   return { hit: false, libraryTrack };
 }
 
 function writePersistentLyrics(libraryTrack, result) {
-  if (libraryTrack?.id && result) updateTrackLyrics(libraryTrack.id, result);
+  if (!libraryTrack?.id || !result) return;
+  updateTrackLyrics(libraryTrack.id, { ...result, source: 'lrclib', sourceId: result.id });
 }
 
 async function fetchSyncedLyrics(track, signal, trace = NOOP_TRACE) {
@@ -283,7 +282,7 @@ async function fetchSyncedLyrics(track, signal, trace = NOOP_TRACE) {
     return persistent.lines;
   }
   const cached = lyricsCache.get(key);
-  // Missing/corrupt local files must refetch even after an earlier successful lookup.
+  // Missing/corrupt stored lyrics must refetch even after an earlier successful lookup.
   if (!persistent.libraryTrack && cached && Date.now() - cached.at < 60000) {
     endCacheLookup({ cache: 'hit', source: 'memory' });
     return cached.lines;
@@ -582,7 +581,7 @@ async function runLyricsWorker(
   }
   if (!lines) {
     const local = getTrackFromCache({ id: track?.id, titleSan: track?.titleSan });
-    const plain = readLyrics(indexPath, local?.lyrics);
+    const plain = getTrackLyrics(local);
     if (plain?.plainLyrics && !plain.lines.length) {
       session.lyricsStatus = 'plain';
       session.lyricsPlainText = plain.plainLyrics;

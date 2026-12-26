@@ -91,6 +91,18 @@ const MIGRATIONS = [
     records INTEGER NOT NULL,
     imported_at TEXT NOT NULL
   ) WITHOUT ROWID;
+  `,
+  `
+  -- One complete TTML document per track. source and source_id are NULL when unknown, as for
+  -- lyrics imported from files. tracks.lyrics_path is only read by that import from now on.
+  CREATE TABLE track_lyrics (
+    track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+    ttml TEXT NOT NULL,
+    source TEXT,
+    source_id TEXT,
+    status TEXT NOT NULL CHECK (status IN ('synced', 'plain')),
+    updated_at TEXT NOT NULL
+  );
   `
 ];
 

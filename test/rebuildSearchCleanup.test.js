@@ -7,8 +7,13 @@ const { spawnSync } = require('child_process');
 const { MusicSearchIndex } = require('../src/core/musicSearchIndex');
 const { libraryDataFile } = require('../src/core/libraryPaths');
 const { importLegacyData } = require('../src/database/legacyImport');
+const { importLyrics } = require('../src/database/lyricsImport');
 
 const script = path.resolve(__dirname, '../scripts/rebuild-search.js');
+function migrate(options) {
+  importLegacyData(options);
+  importLyrics(options);
+}
 function runRebuild(directory, indexPath = path.join(directory, 'index.json')) {
   return spawnSync(process.execPath, [script], {
     cwd: directory,
@@ -66,7 +71,7 @@ test('rebuild safely organizes active data and removes only recognized obsolete 
   const oldIndex = new MusicSearchIndex({ storePath: path.join(directory, 'search.sqlite') });
   oldIndex.synchronize(library.tracks);
   oldIndex.close();
-  importLegacyData({ indexPath });
+  migrate({ indexPath });
   assert.equal(
     libraryDataFile(indexPath, 'youtube-music-cache.json'),
     path.join(directory, 'youtube-music-cache.json')
@@ -136,7 +141,7 @@ test('corrupt or missing library and failed search creation never delete existin
   fs.writeFileSync(backup, 'preserve backup');
   fs.writeFileSync(embeddings, 'preserve embeddings');
   assert.match(runRebuild(directory).stderr, /migrate:sqlite/);
-  importLegacyData({ indexPath });
+  migrate({ indexPath });
   const valid = fs.readFileSync(database);
   fs.writeFileSync(database, 'not a database');
   assert.notEqual(runRebuild(directory).status, 0);
@@ -158,7 +163,7 @@ test('conflicting cache files are retained instead of overwriting metadata or an
   fs.mkdirSync(path.join(directory, 'stats'));
   fs.writeFileSync(path.join(directory, 'analytics.json'), 'old analytics');
   fs.writeFileSync(path.join(directory, 'stats', 'analytics.json'), 'different analytics');
-  importLegacyData({ indexPath: path.join(directory, 'index.json') });
+  migrate({ indexPath: path.join(directory, 'index.json') });
   const result = runRebuild(directory);
   assert.equal(result.status, 0, result.stderr || result.stdout);
   assert.match(result.stderr, /Kept analytics\.json/);
@@ -175,7 +180,7 @@ test('custom index names are protected even when they match an obsolete filename
   const original = JSON.stringify(library);
   fs.writeFileSync(indexPath, original);
   fs.unlinkSync(path.join(directory, 'index.json'));
-  importLegacyData({ indexPath });
+  migrate({ indexPath });
   const result = runRebuild(directory, indexPath);
   assert.equal(result.status, 0, result.stderr || result.stdout);
   assert.equal(fs.readFileSync(indexPath, 'utf8'), original);
@@ -187,7 +192,7 @@ test('imported analytics keep counting after a rebuild and process restart', (t)
     path.join(directory, 'analytics.json'),
     JSON.stringify({ totals: { playRequests: 4 } })
   );
-  importLegacyData({ indexPath });
+  migrate({ indexPath });
   const rebuilt = runRebuild(directory);
   assert.equal(rebuilt.status, 0, rebuilt.stderr || rebuilt.stdout);
   const service = path.resolve(__dirname, '../src/services/analyticsService.js');
@@ -212,7 +217,7 @@ test('rebuild refuses to clean up when either search database is in use', (t) =>
   fs.writeFileSync(backup, 'backup');
   fs.writeFileSync(path.join(directory, 'embeddings.jsonl'), 'legacy');
   const oldPath = path.join(directory, 'search.sqlite');
-  importLegacyData({ indexPath: path.join(directory, 'index.json') });
+  migrate({ indexPath: path.join(directory, 'index.json') });
   const old = new MusicSearchIndex({ storePath: oldPath });
   old.synchronize(library.tracks);
   const busyLegacy = runRebuild(directory);

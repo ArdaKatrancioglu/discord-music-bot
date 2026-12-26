@@ -18,6 +18,7 @@ It allows users to play, queue, pause, skip, and cache YouTube audio directly in
   - Replays cached songs instantly without re-downloading
   - Filenames automatically include both the **video ID** and **song title**
   - Searches cached title/artist fields with SQLite FTS5 and RapidFuzz before falling back to YouTube
+  - Also finds cached songs by a quoted line of their lyrics
 
 - **Measured YouTube recovery pipeline**
   - Metadata tries without cookies first, then retries with `cookies.txt`
@@ -130,9 +131,8 @@ The project directory structure should be:
 ```
 project/
 ├── data/                            # Persistent bot data (Docker bind mount)
-│   ├── bot.sqlite                   # Library, metadata lookup cache and statistics
+│   ├── bot.sqlite                   # Library, lyrics, metadata lookup cache and statistics
 │   ├── music/                       # Audio/video media and resumable downloads
-│   ├── lyrics/                      # Per-track TTML lyrics
 │   └── cache/
 │       └── search.sqlite            # Rebuildable SQLite FTS5 search index
 │
@@ -295,12 +295,13 @@ All persistent state lives in one SQLite database, `data/bot.sqlite`:
 | :--------------------- | :----------------------------------------------------------------- |
 | `tracks`               | Library. `id` is a stable internal key, `video_id` the YouTube ID  |
 | `track_artists`        | Structured artists of a track, in order                            |
+| `track_lyrics`         | One complete TTML document per track, with source and status       |
 | `music_metadata_cache` | Cached YouTube Music lookups, including confirmed misses           |
 | `analytics_*`          | Counters, per-strategy attempts and errors, the last 200 events    |
-| `legacy_imports`       | Which JSON files were imported, with their hash                    |
+| `legacy_imports`       | Which JSON and lyrics files were imported, with their hash         |
 
-Audio and TTML lyrics stay on disk and are referenced by path. `cache/search.sqlite` is a
-separate, disposable index derived from `tracks`.
+Audio stays on disk and is referenced by path. `cache/search.sqlite` is a separate,
+disposable index derived from `tracks` and `track_lyrics`.
 
 - Only `src/database/` contains SQL for this data. Commands and services use
   `musicIndex`, `analyticsService` and the metadata resolver.
@@ -321,6 +322,7 @@ cp -a data data-backup
 docker compose build discord-bot
 docker compose run --rm --no-deps discord-bot npm run migrate:sqlite -- --dry-run
 docker compose run --rm --no-deps discord-bot npm run migrate:sqlite
+docker compose run --rm --no-deps discord-bot npm run migrate:lyrics
 docker compose up -d
 ```
 
@@ -335,6 +337,39 @@ the bot and run the previous version; it continues from the JSON files, without 
 added since the migration. After rolling back, delete `bot.sqlite` (and its `-wal`/`-shm`
 files) before migrating again, otherwise the newer JSON changes are ignored.
 
+### Migrate lyrics files
+
+Earlier versions stored lyrics as `lyrics/<video-id>.ttml`. The bot refuses to start while
+such files exist that have not been imported, because it would otherwise download them again:
+
+```sh
+docker compose stop discord-bot
+cp -a data data-before-lyrics
+docker compose build discord-bot
+docker compose run --rm --no-deps discord-bot npm run migrate:lyrics -- --dry-run
+docker compose run --rm --no-deps discord-bot npm run migrate:lyrics
+docker compose up -d
+```
+
+The dry run performs the whole migration on a temporary copy of the database. The real one
+runs in a single transaction and compares every stored document with its file, byte for byte.
+A file belongs to the track that recorded its path, or otherwise to the track with its video
+ID. Nothing is downloaded. These cases are listed as notes and counted:
+
+| Count          | Meaning                                                              |
+| :------------- | :------------------------------------------------------------------- |
+| `malformed`    | Not UTF-8 or not readable by the bot; it looked these up again before |
+| `orphaned`     | No track uses the file                                               |
+| `superseded`   | The track already uses another file                                  |
+| `conflicting`  | The database has different lyrics, which are kept                    |
+| `missingFiles` | A track refers to a file that does not exist                         |
+| `sharedFiles`  | Several tracks use the same file; each receives a copy               |
+
+The files are never changed and are not used afterwards, so they serve as a backup. Rerunning
+is safe and imports files that were added or repaired since. The lyrics search index is built
+at the next start. The previous bot version cannot open the upgraded database: to roll back,
+stop the bot, restore the copy of `data/` and run the previous version.
+
 ## Music library v2
 
 Playback and downloads continue to use the original YouTube recording and existing audio
@@ -344,7 +379,7 @@ Last.fm recommendation feature are unchanged.
 
 The library is stored in `data/bot.sqlite`. `BOT_DATA_DIR` changes the data root.
 `MUSIC_INDEX_PATH` can still name a legacy index file; the database is kept beside it. Media is stored in the
-sibling `music/` directory, TTML in `lyrics/`, and derived data in `cache/`. Docker mounts
+sibling `music/` directory and derived data in `cache/`. Docker mounts
 `./data` at `/app/data`. A track has this shape (values are illustrative):
 
 ```json
@@ -363,7 +398,6 @@ sibling `music/` directory, TTML in `lyrics/`, and derived data in `cache/`. Doc
   "artworkUrl": null,
   "musicId": "pqrUQrAcfo4",
   "metadataSource": "youtube-music",
-  "lyrics": "lyrics/bpOSxM0rNPM.ttml",
   "lyricsOffset": 0
 }
 ```
@@ -414,15 +448,15 @@ is renamed, removed, or downloaded.
 
 ### Lyrics and search
 
-`lyrics` is only a portable `lyrics/<permanent-id>.ttml` path or `null`; no persistent
-found/not-found flag remains. Existing source timestamps and offsets survive migration.
+Lyrics are stored in `track_lyrics` as complete TTML documents; `status` is `synced` or
+`plain`, and `source` is `NULL` when unknown. No persistent not-found flag exists. Existing source timestamps and offsets survive migration.
 TTML uses the W3C namespace, standard timing attributes, Unicode/XML escaping,
 line ends from the next distinct timestamp or available recording duration, and
 untimed paragraphs for plain lyrics. Real structured word times can be stored as
 spans; line-only LRCLIB results never receive invented word times. The parser supports
 this generated TTML subset, not arbitrary TTML styling or parent-relative timing.
 
-Lyrics consumers parse local TTML to runtime arrays. Missing or corrupt files trigger
+Lyrics consumers parse stored TTML to runtime arrays. Missing or corrupt lyrics trigger
 a new LRCLIB lookup with clean title, artist, album and playable duration. Plain lyrics
 are shown without synchronized highlighting. Failed lookups are cached only briefly
 in memory, allowing later retries. New candidates with a duration difference over eight
@@ -445,6 +479,14 @@ Confidence requires score >= 0.80, weighted query quality >= 0.80, coverage >= 0
 and a top-two score margin >= 0.045. Ambiguous or weak matches fall back to the
 existing YouTube search flow. Scores are relevance measures, not probabilities.
 Artist-only queries may be ambiguous when several songs share that artist.
+
+Only when no title or artist matches, and the result is not ambiguous, the query is looked up
+in the lyrics. A third FTS5 trigram index holds the visible text of each song as one document.
+A match needs at least four different words quoted exactly, or six words that RapidFuzz rates
+90% similar to a passage, and it must fit a single song; anything less continues to YouTube.
+Two characters count as a word in scripts without spaces. The index is brought up to date
+before every lyrics search, and `rebuild:search` recreates it.
+
 SQLite is bundled in Node; Node >= 22.13 is required (Docker uses Node 22).
 `cache/search.sqlite` is derived from `bot.sqlite`, updates incrementally, and can be
 recreated without changing metadata, lyrics or audio. No external search service
@@ -469,6 +511,7 @@ docker compose build discord-bot
 docker compose run --rm --no-deps discord-bot npm run migrate:layout -- --dry-run
 docker compose run --rm --no-deps discord-bot npm run migrate:layout
 docker compose run --rm --no-deps discord-bot npm run migrate:sqlite
+docker compose run --rm --no-deps discord-bot npm run migrate:lyrics
 docker compose run --rm --no-deps discord-bot npm run rebuild:search
 docker compose up -d
 ```
@@ -510,6 +553,9 @@ docker compose build discord-bot
 # Once, when upgrading from the JSON files.
 docker compose run --rm --no-deps discord-bot npm run migrate:sqlite
 
+# Once, when lyrics are still stored as files.
+docker compose run --rm --no-deps discord-bot npm run migrate:lyrics
+
 # Optional preview; no metadata network requests and no file changes.
 docker compose run --rm --no-deps discord-bot npm run prepare:library -- --dry-run --offline --relocate-audio
 
@@ -538,7 +584,7 @@ another position, add `--offset 50` (zero-based). A full preparation without the
 is simplest for an established library. It can take several minutes depending on
 YouTube responses; unsuccessful recognition does not imply the video is a song.
 
-The database, media, TTML files and `cache/search.sqlite` remain in the host's mounted
+The database, media and `cache/search.sqlite` remain in the host's mounted
 `data` folder. Compose `up` starts the bot; run preparation beforehand
 when enriching an existing library. For an already-enriched server library, run:
 
@@ -553,7 +599,7 @@ The rebuild also moves legacy YouTube Music cache and analytics files into `cach
 and `stats/`, then
 permanently removes recognized `index.json.backup*`/`index.json.bak` files, obsolete
 `embeddings.jsonl` files and their recognized backups, and the old root-level search
-database after verifying the new index. Audio, TTML lyrics, `index.json`, unrelated
+database after verifying the new index. Audio, old TTML files, `index.json`, unrelated
 files and differently named backups are left in place. If both an existing root cache
 and its organized counterpart differ, both are retained and a warning is printed.
 Stop the bot before this command so it does not keep using the old file locations.

@@ -14,8 +14,7 @@ const COLUMNS = {
   url: 'url',
   duration: 'duration',
   artworkUrl: 'artwork_url',
-  musicId: 'music_id',
-  lyrics: 'lyrics_path'
+  musicId: 'music_id'
 };
 const OPTIONAL_COLUMNS = {
   displayTitle: 'display_title',
@@ -90,7 +89,6 @@ class TrackRepository {
       insertArtist: prepare(
         'INSERT INTO track_artists(track_id, position, artist_id, name) VALUES(?, ?, ?, ?)'
       ),
-      lyrics: prepare('UPDATE tracks SET lyrics_path = ? WHERE video_id = ? RETURNING id'),
       offsetByVideoId: prepare(
         'UPDATE tracks SET lyrics_offset = ? WHERE video_id = ? RETURNING id'
       ),
@@ -154,6 +152,11 @@ class TrackRepository {
     return row?.id ?? null;
   }
 
+  // The internal key of a track, which other tables refer to.
+  findKey(track) {
+    return this.findRow(track)?.id ?? null;
+  }
+
   has(track) {
     return Boolean(this.findRow(track));
   }
@@ -191,10 +194,6 @@ class TrackRepository {
       const current = this.findByKey(key);
       if (current) this.write(normalizeTrack(change(current)), key);
     });
-  }
-
-  setLyrics(videoId, reference) {
-    return this.statements.lyrics.get(reference, videoId)?.id ?? null;
   }
 
   setLyricsOffset({ id, titleSan }, offset) {

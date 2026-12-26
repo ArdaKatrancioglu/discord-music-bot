@@ -1,4 +1,5 @@
-function normalizeTrack(track) {
+// Lyrics are stored separately; a lyrics field from an older library is not part of a track.
+function normalizeTrack({ lyrics: _lyrics, ...track }) {
   const videoTitle = track.videoTitle ?? track.displayTitle ?? track.title ?? '';
   return {
     ...track,
@@ -13,8 +14,7 @@ function normalizeTrack(track) {
     url: track.url ?? null,
     duration: track.duration ?? null,
     artworkUrl: track.artworkUrl || null,
-    musicId: track.musicId || null,
-    lyrics: typeof track.lyrics === 'string' ? track.lyrics : null
+    musicId: track.musicId || null
   };
 }
 

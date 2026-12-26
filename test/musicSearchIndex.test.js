@@ -125,7 +125,7 @@ test('FTS5 retrieval caps candidates at 100 and uses trigrams for a wholly missp
   assert.equal(typo.match?.id, 'typo');
   assert.equal(
     index.db.prepare('SELECT count(*) AS n FROM sqlite_master WHERE sql LIKE \'%fts5%\'').get().n,
-    2
+    3
   );
 });
 

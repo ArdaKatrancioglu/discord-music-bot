@@ -3,7 +3,7 @@ const path = require('path');
 const { parseCachedMp3Filename } = require('../utils/titleUtils');
 const { getDatabase } = require('../database/store');
 const { TrackRepository } = require('../database/trackRepository');
-const { readLyrics, writeLyrics } = require('./lyricsStore');
+const { LyricsRepository } = require('../database/lyricsRepository');
 const {
   databasePath,
   resolveIndexPath,
@@ -33,6 +33,7 @@ if (fs.existsSync(root) && fs.readdirSync(root).some((file) => MEDIA_FILE_PATTER
 
 const database = getDatabase();
 const tracks = new TrackRepository(database);
+const lyricsDocuments = new LyricsRepository(database);
 const dataVersion = database.prepare('PRAGMA data_version');
 
 // Search and shuffle need the whole library, so keep the last read, by internal key.
@@ -96,27 +97,29 @@ function getTrackFromCache({ id, titleSan }) {
 }
 
 function addTrackToCache(track) {
-  const key = tracks.save(
-    track.lyrics && !readLyrics(indexPath, track.lyrics) ? { ...track, lyrics: null } : track
-  );
-  return { ...refreshSnapshot(key) };
+  return { ...refreshSnapshot(tracks.save(track)) };
 }
 
+// Parsed lyrics of a library track, or null when there are none or they cannot be read.
+function getTrackLyrics(track) {
+  try {
+    const key = track ? tracks.findKey(track) : null;
+    return key === null ? null : lyricsDocuments.read(key);
+  } catch (error) {
+    console.warn('[Lyrics Cache] Could not read lyrics:', error.message);
+    return null;
+  }
+}
+
+// Stores fetched lyrics, or removes the stored ones when lyrics is null.
 function updateTrackLyrics(trackId, lyrics) {
   if (!trackId) return false;
   try {
-    let reference = null;
-    if (lyrics && typeof lyrics === 'object') {
-      const track = tracks.findByVideoId(trackId);
-      reference = track && writeLyrics(indexPath, track, lyrics);
-      if (!reference) return false;
-    } else if (lyrics !== null) {
-      if (!readLyrics(indexPath, lyrics)) return false;
-      reference = lyrics;
-    }
-    const key = tracks.setLyrics(trackId, reference);
-    if (key === null) return false;
-    refreshSnapshot(key);
+    const track = tracks.findByVideoId(trackId);
+    if (!track) return false;
+    const key = tracks.findKey(track);
+    if (lyrics) return lyricsDocuments.save(key, lyrics, track);
+    lyricsDocuments.remove(key);
     return true;
   } catch (error) {
     console.warn('[Lyrics Cache] Could not persist lyrics:', error.message);
@@ -145,6 +148,7 @@ module.exports = {
   indexPath,
   musicDir,
   getTrackFromCache,
+  getTrackLyrics,
   addTrackToCache,
   updateTrackLyrics,
   updateTrackLyricsOffset,

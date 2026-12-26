@@ -10,10 +10,10 @@ const { normalizeTrack } = require('../src/core/trackModel');
 const { importLegacyData } = require('../src/database/legacyImport');
 const { openDatabase } = require('../src/database/database');
 const { TrackRepository } = require('../src/database/trackRepository');
-const { readLyrics } = require('../src/core/lyricsStore');
+const { LyricsRepository } = require('../src/database/lyricsRepository');
 const lyricsServiceModule = path.resolve(__dirname, '../src/services/lyricsService.js');
 
-test('updateTrackLyrics changes only the matching track lyrics field', () => {
+test('lyrics are stored for the matching track only and play from SQLite', () => {
   const tempDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-music-index-'));
   const dataDirectory = path.join(tempDirectory, 'data');
   fs.mkdirSync(dataDirectory);
@@ -65,20 +65,20 @@ test('updateTrackLyrics changes only the matching track lyrics field', () => {
   try {
     assert.equal(child.status, 0, child.stderr);
     const db = openDatabase(path.join(dataDirectory, 'bot.sqlite'), { readOnly: true });
-    const updatedIndex = { tracks: new TrackRepository(db).list() };
+    const repository = new TrackRepository(db);
+    const updatedIndex = { tracks: repository.list() };
+    const stored = new LyricsRepository(db).get(repository.findKey({ id: 'track-1' }));
+    const other = new LyricsRepository(db).get(repository.findKey({ id: 'track-2' }));
     db.close();
+    assert.match(stored.ttml, /begin="00:00:12\.340"/);
+    assert.deepEqual([stored.source, stored.status, other], ['lrclib', 'synced', null]);
+    assert.equal(fs.existsSync(path.join(dataDirectory, 'lyrics')), false);
     assert.equal(fs.readFileSync(path.join(dataDirectory, 'index.json'), 'utf8'), legacyText);
     assert.deepEqual(updatedIndex.tracks[0], {
       ...normalizeTrack(originalIndex.tracks[0]),
-      lyrics: 'lyrics/track-1.ttml',
       lyricsOffset: 2
     });
     assert.deepEqual(updatedIndex.tracks[1], normalizeTrack(originalIndex.tracks[1]));
-    assert.equal(
-      readLyrics(path.join(dataDirectory, 'index.json'), updatedIndex.tracks[0].lyrics).lines[0]
-        .timestamp,
-      12.34
-    );
 
     const cacheReadScript = `
       const { enableLyrics, disableLyrics } = require(${JSON.stringify(lyricsServiceModule)});

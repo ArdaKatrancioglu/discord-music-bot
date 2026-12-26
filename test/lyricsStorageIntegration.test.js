@@ -1,16 +1,19 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('fs');
-const path = require('path');
-const { addTrackToCache, getTrackFromCache, indexPath } = require('../src/core/musicIndex');
+const {
+  addTrackToCache,
+  getTrackFromCache,
+  getTrackLyrics,
+  updateTrackLyrics
+} = require('../src/core/musicIndex');
+const { getDatabase } = require('../src/database/store');
 const {
   fetchSyncedLyrics,
   selectBestResult,
   parseTrackIdentity
 } = require('../src/services/lyricsService');
-const { readLyrics } = require('../src/core/lyricsStore');
 
-test('lyrics reads TTML, refetches missing/corrupt files with clean metadata and stores only a relative path', async () => {
+test('lyrics are read from SQLite and refetched with clean metadata when missing or corrupt', async () => {
   const originalFetch = global.fetch;
   let requests = 0;
   const track = {
@@ -21,8 +24,7 @@ test('lyrics reads TTML, refetches missing/corrupt files with clean metadata and
     duration: 20,
     videoTitle: 'Uploader Official Video',
     filePath: '/audio/unchanged.webm',
-    titleSan: 'old_file',
-    lyrics: null
+    titleSan: 'old_file'
   };
   addTrackToCache(track);
   global.fetch = async (url) => {
@@ -35,6 +37,7 @@ test('lyrics reads TTML, refetches missing/corrupt files with clean metadata and
       status: 200,
       json: async () => [
         {
+          id: 4711,
           trackName: track.title,
           artistName: track.artist,
           duration: 20,
@@ -45,16 +48,16 @@ test('lyrics reads TTML, refetches missing/corrupt files with clean metadata and
   };
   try {
     assert.equal((await fetchSyncedLyrics(track))[0].timestamp, 1.2345);
-    const cached = getTrackFromCache({ id: track.id });
-    assert.equal(cached.lyrics, 'lyrics/lyricstest1.ttml');
-    const file = path.join(path.dirname(indexPath), cached.lyrics);
-    assert.equal(readLyrics(indexPath, cached.lyrics).lines[0].text, 'İ & 世界');
+    assert.equal(getTrackLyrics(track).lines[0].text, 'İ & 世界');
+    const row = getDatabase().prepare('SELECT * FROM track_lyrics').get();
+    assert.deepEqual([row.source, row.source_id, row.status], ['lrclib', '4711', 'synced']);
     await fetchSyncedLyrics(track);
     assert.equal(requests, 1);
-    fs.writeFileSync(file, 'broken');
+    getDatabase().exec('UPDATE track_lyrics SET ttml = \'broken\'');
+    assert.equal(getTrackLyrics(track), null);
     await fetchSyncedLyrics(track);
     assert.equal(requests, 2);
-    fs.unlinkSync(file);
+    assert.equal(updateTrackLyrics(track.id, null), true);
     await fetchSyncedLyrics(track);
     assert.equal(requests, 3);
     assert.equal(getTrackFromCache({ id: track.id }).filePath, track.filePath);
@@ -87,8 +90,7 @@ test('plain-only LRCLIB results persist as untimed TTML', async () => {
   });
   try {
     assert.equal(await fetchSyncedLyrics(track), null);
-    const local = getTrackFromCache({ id: track.id });
-    assert.equal(readLyrics(indexPath, local.lyrics).plainLyrics, 'Plain lyrics 世界');
+    assert.equal(getTrackLyrics(track).plainLyrics, 'Plain lyrics 世界');
   } finally {
     global.fetch = originalFetch;
   }

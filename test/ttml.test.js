@@ -1,10 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
 const { createTtml, parseTtml } = require('../src/core/ttml');
-const { readLyrics, writeLyrics } = require('../src/core/lyricsStore');
+const { isLyricsReference } = require('../src/core/legacyLyricsFiles');
 
 test('LRC conversion preserves Unicode, escaping, repeated timestamps and source precision', () => {
   const xml = createTtml(
@@ -93,24 +90,8 @@ test('plain lyrics are untimed and unusable inputs stay absent', () => {
   assert.throws(() => parseTtml('<!DOCTYPE x [<!ENTITY y "unsafe">]><tt/>'));
 });
 
-test('local storage returns null for missing/corrupt/unsafe files and writes portable references', () => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ttml-test-'));
-  const indexPath = path.join(directory, 'custom-index.json');
-  try {
-    const reference = writeLyrics(
-      indexPath,
-      { id: 'bpOSxM0rNPM', duration: 5 },
-      { syncedLyrics: '[00:01]line' }
-    );
-    assert.equal(reference, 'lyrics/bpOSxM0rNPM.ttml');
-    assert.equal(readLyrics(indexPath, reference).lines[0].timestamp, 1);
-    assert.equal(readLyrics(indexPath, '../outside.ttml'), null);
-    assert.equal(readLyrics(indexPath, '/absolute.ttml'), null);
-    fs.writeFileSync(path.join(directory, reference), 'corrupt');
-    assert.equal(readLyrics(indexPath, reference), null);
-    fs.unlinkSync(path.join(directory, reference));
-    assert.equal(readLyrics(indexPath, reference), null);
-  } finally {
-    fs.rmSync(directory, { recursive: true, force: true });
-  }
+test('only plain files inside lyrics/ are accepted as references of older libraries', () => {
+  assert.equal(isLyricsReference('lyrics/bpOSxM0rNPM.ttml'), true);
+  for (const reference of ['../outside.ttml', '/absolute.ttml', 'lyrics/../x.ttml', '', null, {}])
+    assert.equal(isLyricsReference(reference), false);
 });

@@ -11,7 +11,7 @@ const { TrackRepository } = require('../src/database/trackRepository');
 const { MusicMetadataRepository } = require('../src/database/musicMetadataRepository');
 const { MusicSearchIndex } = require('../src/core/musicSearchIndex');
 const { normalizeTrack } = require('../src/core/trackModel');
-const { readLyrics } = require('../src/core/lyricsStore');
+const { LyricsRepository } = require('../src/database/lyricsRepository');
 
 const analyticsService = path.resolve(__dirname, '../src/services/analyticsService.js');
 
@@ -72,7 +72,6 @@ const fullTrack = {
   artworkUrl: 'https://i/2.jpg',
   musicId: 'pqrUQrAcfo4',
   metadataSource: 'youtube-music',
-  lyrics: null,
   lyricsOffset: -2,
   custom: { kept: [1, 'İ 世界'] }
 };
@@ -206,7 +205,6 @@ test('malformed and duplicate records are reported and never lost silently', (t)
   assert.equal(tracks[0].artist, 'Only here');
   assert.equal(tracks[0].duration, 200);
   assert.deepEqual(tracks.slice(1, 3).map((track) => track.id), ['bbbbbbbbbbb', 'short']);
-  assert.equal(tracks[2].lyrics, null);
   assert.equal(sources['music-metadata'].skipped, 2);
   for (const pattern of [
     /track 2 .*merged/,
@@ -221,7 +219,7 @@ test('malformed and duplicate records are reported and never lost silently', (t)
     assert.ok(issues.some((issue) => pattern.test(issue)), String(pattern));
 });
 
-test('version 1 embedded lyrics become TTML files', (t) => {
+test('version 1 embedded lyrics become stored TTML documents', (t) => {
   const library = fixture(t, {
     library: {
       version: 1,
@@ -240,10 +238,15 @@ test('version 1 embedded lyrics become TTML files', (t) => {
   importLegacyData({ indexPath: library.indexPath, dryRun: true });
   assert.equal(fs.existsSync(path.join(library.directory, 'lyrics')), false);
   importLegacyData({ indexPath: library.indexPath });
-  const [synced, plain, none] = library.list();
-  assert.equal(readLyrics(library.indexPath, synced.lyrics).lines[0].timestamp, 1.123);
-  assert.equal(readLyrics(library.indexPath, plain.lyrics).plainLyrics, 'Plain & simple\n你好');
-  assert.equal(none.lyrics, null);
+  library.read((db) => {
+    const tracks = new TrackRepository(db);
+    const lyrics = new LyricsRepository(db);
+    const read = (id) => lyrics.read(tracks.findKey({ id }));
+    assert.equal(read('bpOSxM0rNPM').lines[0].timestamp, 1.123);
+    assert.equal(read('plaintrack1').plainLyrics, 'Plain & simple\n你好');
+    assert.equal(read('nomusic1234'), null);
+  });
+  assert.equal(fs.existsSync(path.join(library.directory, 'lyrics')), false);
 });
 
 test('a corrupt library aborts everything; corrupt derived files are reported and kept', (t) => {
@@ -260,9 +263,8 @@ test('a corrupt library aborts everything; corrupt derived files are reported an
 
 test('failed lyrics conversion rolls the whole import back', (t) => {
   const library = fixture(t, {
-    tracks: [fullTrack, { id: 'plaintrack1', title: 'Plain', lyrics: { plainLyrics: 'words' } }]
+    tracks: [fullTrack, { id: 'plaintrack1', title: 'Plain', lyrics: { plainLyrics: 'not XML \u0001' } }]
   });
-  fs.writeFileSync(path.join(library.directory, 'lyrics'), 'prevents directory creation');
   assert.throws(() => importLegacyData({ indexPath: library.indexPath }));
   assert.equal(fs.existsSync(path.join(library.directory, 'bot.sqlite')), false);
 });

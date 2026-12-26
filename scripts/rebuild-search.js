@@ -3,6 +3,7 @@ const fs = require('fs');
 const { DatabaseSync } = require('node:sqlite');
 const { openLibraryDatabase } = require('../src/database/store');
 const { TrackRepository } = require('../src/database/trackRepository');
+const { LyricsRepository } = require('../src/database/lyricsRepository');
 const { MusicSearchIndex } = require('../src/core/musicSearchIndex');
 const { trackKey } = require('../src/core/searchText');
 const { libraryCacheDirectory, resolveIndexPath } = require('../src/core/libraryPaths');
@@ -12,12 +13,16 @@ function rebuildSearch(indexPath = resolveIndexPath()) {
   indexPath = path.resolve(indexPath);
   // Read only: a missing or corrupt library must never trigger cleanup.
   const libraryDatabase = openLibraryDatabase(indexPath, { readOnly: true });
-  let tracks;
   try {
-    tracks = new TrackRepository(libraryDatabase).list();
+    return rebuildFrom(libraryDatabase, indexPath);
   } finally {
     libraryDatabase.close();
   }
+}
+
+function rebuildFrom(libraryDatabase, indexPath) {
+  const tracks = new TrackRepository(libraryDatabase).list();
+  const lyrics = new LyricsRepository(libraryDatabase);
   const dataDirectory = libraryCacheDirectory(indexPath);
   if (fs.existsSync(dataDirectory) && !fs.lstatSync(dataDirectory).isDirectory()) {
     throw new Error(`Cannot organize library: ${dataDirectory} is not a directory`);
@@ -40,8 +45,9 @@ function rebuildSearch(indexPath = resolveIndexPath()) {
       legacyGuards.push(guard);
       guard.exec('PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; ROLLBACK;');
     }
-    index = new MusicSearchIndex({ storePath, exclusive: true });
+    index = new MusicSearchIndex({ storePath, exclusive: true, lyrics });
     result = index.synchronize(tracks, { rebuild: true });
+    result.lyrics = index.synchronizeLyrics({ rebuild: true });
     const expected = new Set(tracks.map(trackKey)).size;
     if (
       result.indexed !== expected ||
@@ -50,7 +56,7 @@ function rebuildSearch(indexPath = resolveIndexPath()) {
       throw new Error('Search index verification failed; old files were not cleaned');
     }
     index.db.exec(
-      'INSERT INTO words(words) VALUES(\'integrity-check\'); INSERT INTO trigrams(trigrams) VALUES(\'integrity-check\');'
+      'INSERT INTO words(words) VALUES(\'integrity-check\'); INSERT INTO trigrams(trigrams) VALUES(\'integrity-check\'); INSERT INTO lyrics(lyrics) VALUES(\'integrity-check\');'
     );
   } catch (error) {
     if (/database is locked|database is busy/i.test(error.message)) {

@@ -188,7 +188,23 @@ function selectConfidentMatch(candidates, { threshold = 0.8, minimumMargin = 0.0
   };
 }
 
+// How many words these tokens are worth. Scripts written without spaces put a phrase in one token.
+const UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}]/u;
+function phraseWords(tokens) {
+  return tokens.reduce(
+    (sum, token) => sum + (UNSPACED.test(token) ? Math.ceil(Array.from(token).length / 2) : 1),
+    0
+  );
+}
+
+function trigrams(token) {
+  const characters = Array.from(token);
+  return characters.slice(2).map((_, index) => characters.slice(index, index + 3).join(''));
+}
+
 module.exports = {
+  phraseWords,
+  trigrams,
   normalizeText,
   tokenize,
   trackKey,

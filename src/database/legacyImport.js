@@ -4,12 +4,12 @@ const path = require('path');
 const crypto = require('crypto');
 const { isDeepStrictEqual } = require('util');
 const { databasePath, libraryDataFile, MEDIA_FILE_PATTERN } = require('../core/libraryPaths');
-const { lyricsFile, readLyrics, writeLyrics } = require('../core/lyricsStore');
-const { createTtml } = require('../core/ttml');
+const { isLyricsReference } = require('../core/legacyLyricsFiles');
 const { lockOfflineLibrary } = require('../core/offlineGuard');
 const { normalizeTrack } = require('../core/trackModel');
 const { openDatabase, transaction } = require('./database');
 const { TrackRepository } = require('./trackRepository');
+const { LyricsRepository } = require('./lyricsRepository');
 const { MusicMetadataRepository } = require('./musicMetadataRepository');
 const { AnalyticsRepository, RECENT_EVENT_LIMIT } = require('./analyticsRepository');
 
@@ -99,25 +99,19 @@ function cleanTrack(source, label, report) {
   return track;
 }
 
-function importedLyrics(indexPath, source, track, label, { dryRun, report }) {
+// Libraries older than version 2 embedded lyrics in the index. Later ones refer to a TTML file,
+// whose path is recorded for migrate:lyrics. The first lyrics of a track win.
+function importTrackLyrics(db, key, source, track, label, report) {
   const { lyrics } = source;
   if (isObject(lyrics)) {
-    // Libraries older than version 2 embedded lyrics in the index.
-    if (!createTtml(lyrics, track.duration)) return null;
-    if (!/^[A-Za-z0-9_-]+$/.test(track.id || '')) {
-      report(`${label}: embedded lyrics have no usable track ID and stay only in the JSON file`);
-      return null;
-    }
-    return dryRun ? `lyrics/${track.id}.ttml` : writeLyrics(indexPath, track, lyrics);
-  }
-  if (typeof lyrics !== 'string' || !lyrics) return null;
-  if (!lyricsFile(indexPath, lyrics)) {
-    report(`${label}: dropped invalid lyrics path`);
-    return null;
-  }
-  // Keep the reference: the bot already refetches lyrics whose file is missing or corrupt.
-  if (!readLyrics(indexPath, lyrics)) report(`${label}: ${lyrics} is missing or unreadable`);
-  return lyrics;
+    const repository = new LyricsRepository(db);
+    if (!repository.get(key)) repository.save(key, lyrics, track);
+  } else if (isLyricsReference(lyrics)) {
+    db.prepare('UPDATE tracks SET lyrics_path = coalesce(lyrics_path, ?) WHERE id = ?').run(
+      lyrics,
+      key
+    );
+  } else if (typeof lyrics === 'string' && lyrics) report(`${label}: dropped invalid lyrics path`);
 }
 
 // NULL and absent mean the same thing for every track field.
@@ -129,7 +123,7 @@ function comparable(track) {
   );
 }
 
-function importLibrary(db, text, { indexPath, dryRun, report }) {
+function importLibrary(db, text, { report }) {
   const library = parseLibrary(text);
   for (const key of Object.keys(library))
     if (!['version', 'tracks'].includes(key)) report(`library: ignored unknown field ${key}`);
@@ -153,16 +147,18 @@ function importLibrary(db, text, { indexPath, dryRun, report }) {
       return;
     }
     const track = normalizeTrack(cleanTrack(source, label, report));
-    track.lyrics = importedLyrics(indexPath, source, track, label, { dryRun, report });
-    const key = repository.findDuplicateKey(track);
+    let key = repository.findDuplicateKey(track);
     if (key === null) {
-      written.set(repository.write(track), track);
+      key = repository.write(track);
+      written.set(key, track);
+      importTrackLyrics(db, key, source, track, label, report);
       result.imported++;
     } else if (written.has(key)) {
       // Lookups always returned the first of several duplicates, so its values win.
       const merged = { ...track, ...comparable(written.get(key)) };
       repository.write(merged, key);
       written.set(key, merged);
+      importTrackLyrics(db, key, source, track, label, report);
       report(`${label}: merged into an earlier record of the same track`);
       result.merged++;
     } else {
@@ -371,7 +367,7 @@ function importLegacyData({ indexPath, dryRun = false }) {
     const pending = pendingLegacySources(indexPath, db);
     try {
       transaction(db, () => {
-        const context = { indexPath, dryRun, report: (issue) => issues.push(issue) };
+        const context = { report: (issue) => issues.push(issue) };
         const remember = db.prepare('INSERT INTO legacy_imports VALUES(?, ?, ?, ?)');
         for (const source of pending) {
           const bytes = fs.readFileSync(source.file);

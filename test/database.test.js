@@ -68,7 +68,6 @@ test('saving merges into the matching record and keeps its internal key', (t) =>
   assert.equal(repository.findByTitle('x').title, 'Renamed');
   assert.equal(repository.setLyricsOffset({ titleSan: 'x' }, 4), key + 1);
   assert.equal(repository.findByTitle('x').lyricsOffset, 4);
-  assert.equal(repository.setLyrics('missing', null), null);
   assert.throws(() => repository.write({ ...saved }), /UNIQUE/);
   db.close();
 });

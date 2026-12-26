@@ -73,7 +73,6 @@ test('new download immediately persists normalized metadata and queues the origi
       assert.deepEqual(track.artists, [{ name: 'Artist', id: 'UCartist' }]);
       assert.equal(fs.existsSync(process.env.MUSIC_INDEX_PATH), false);
       assert.equal(track.videoTitle, 'Artist - Song (Official Video)');
-      assert.equal(track.lyrics, null);
       assert.equal(track.album, 'Album');
       assert.equal(track.filePath, filePath);
     })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -55,7 +55,9 @@ function openDatabase(file, { readOnly = false } = {}) {
     db.exec('PRAGMA busy_timeout = 1000; PRAGMA foreign_keys = ON;');
     if (readOnly) {
       if (schemaVersion(db) !== MIGRATIONS.length)
-        throw new Error('Database schema is not current. Start the bot once to update it.');
+        throw new Error(
+          'Database schema is not current. Start the bot once, or run npm run migrate:lyrics, to update it.'
+        );
     } else {
       // NORMAL avoids an fsync per commit. A power cut can drop the last commits, not corrupt.
       db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
