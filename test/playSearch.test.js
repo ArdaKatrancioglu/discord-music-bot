@@ -13,6 +13,7 @@ let music;
 let youtube;
 let brokenDownloads = [];
 let providerLimit = false;
+let describes = true;
 const { YouTubeMusicResolver } = require('../src/core/youtubeMusicMetadata');
 override('../src/core/youtubeMusicMetadata', {
   YouTubeMusicResolver: class extends YouTubeMusicResolver {
@@ -36,10 +37,15 @@ override('../src/core/youtubeMetadata', {
 });
 const { getTrackFromCache, musicDir } = require('../src/core/musicIndex');
 override('../src/services/downloadService', {
-  downloadTrack: async ({ id }) => {
+  downloadTrack: async ({ id, url, onMetadata }) => {
     // Long enough for an unhandled rejection to end the process.
     await new Promise((resolve) => setTimeout(resolve, 5));
     calls.push(`download:${id}`);
+    assert.ok(url.endsWith(id));
+    if (onMetadata) {
+      if (!describes) throw { code: 1, withoutMetadata: true, providerLimit, attemptHistory: [] };
+      onMetadata(youtube);
+    }
     if (brokenDownloads.includes(id)) 
       throw Object.assign(new Error('gone'), { code: 1, providerLimit });
     const filePath = path.join(musicDir, `${id}_song.webm`);
@@ -47,7 +53,13 @@ override('../src/services/downloadService', {
     return { filePath, attemptHistory: [] };
   }
 });
-override('../src/services/playlistService', { detectIfPlaylist: async () => false });
+override('../src/services/playlistService', {
+  detectIfPlaylist: async () => {
+    calls.push('playlist-check');
+    return false;
+  },
+  handlePlaylist: async () => calls.push('playlist')
+});
 const queued = [];
 override('../src/services/cacheService', {
   queueTrackIntoSession: (_session, _guild, track) => {
@@ -104,6 +116,7 @@ async function play(query, user = query) {
 test.beforeEach((t) => {
   brokenDownloads = [];
   providerLimit = false;
+  describes = true;
   youtube = null;
   t.mock.method(console, 'error', () => {});
 });
@@ -232,9 +245,39 @@ test('links bypass search and keep the exact video', async () => {
     youtube = video(videoId, `Linked upload ${index}`);
     const { calls: made, track } = await play(form(videoId));
     assert.ok(!made.some((call) => call.startsWith('music:')), form(videoId));
-    assert.match(made[0], new RegExp(`^youtube:https://.*${videoId}`));
+    // One yt-dlp run, which also describes the video.
+    assert.deepEqual(made, [`download:${videoId}`, `resolve:${videoId}`]);
     assert.equal(track.id, videoId);
     const again = await play(form(videoId));
     assert.deepEqual(again.calls, []);
   }
+});
+
+test('a link whose download reports no metadata is looked up separately', async () => {
+  describes = false;
+  youtube = video('separate001', 'Separate lookup');
+  const { calls: made, track } = await play('https://youtu.be/separate001');
+  assert.deepEqual(made, [
+    'download:separate001',
+    'youtube:https://youtu.be/separate001',
+    'resolve:separate001',
+    'download:separate001'
+  ]);
+  assert.equal(track.id, 'separate001');
+
+  // YouTube limits requests, so no further ones are made.
+  providerLimit = true;
+  const limited = await play('https://youtu.be/separate002');
+  assert.deepEqual(limited.calls, ['download:separate002']);
+  assert.match(limited.replies.at(-1), /Couldn’t play/);
+});
+
+test('only links that do not show their type are checked for being a playlist', async () => {
+  youtube = video('listedvideo', 'Listed');
+  const list = 'PL1234567890abcdef';
+  const pure = await play(`https://www.youtube.com/playlist?list=${list}`);
+  assert.deepEqual(pure.calls, ['playlist']);
+  const both = await play(`https://www.youtube.com/watch?v=listedvideo&list=${list}`);
+  assert.deepEqual(both.calls, ['playlist-check', 'download:listedvideo', 'resolve:listedvideo']);
+  assert.equal(both.track.id, 'listedvideo');
 });

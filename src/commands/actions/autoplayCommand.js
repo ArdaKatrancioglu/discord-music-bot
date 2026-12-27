@@ -3,8 +3,9 @@ const { resolveGuildIdForBoundAwareCommand } = require('../../services/messageCo
 const { findNextAutoplayTrack } = require('../../services/autoplayRuntimeService');
 const { handlePlayRequest } = require('../../services/playService');
 const {
-  clearAutoplayTimer,
-  scheduleAutoplayCheck
+  cancelAutoplay,
+  claimAutoplaySelection,
+  prepareAutoplay
 } = require('../../services/autoplaySchedulerService');
 const { notify } = require('../../services/statusMessageService');
 const { requestPlayerUpdate } = require('../../services/playerUiService');
@@ -36,7 +37,8 @@ module.exports = {
       let next;
 
       try {
-        next = await findNextAutoplayTrack(session);
+        // The song being prepared already is the next one; do not search for another.
+        next = await (claimAutoplaySelection(session) || findNextAutoplayTrack(session));
       } catch (err) {
         console.error('[AutoplayCommand] ap now failed:', err);
         return message.reply('Couldn’t start autoplay. Please try again.');
@@ -49,13 +51,13 @@ module.exports = {
     session.autoplay = !session.autoplay;
 
     if (session.autoplay) {
-      scheduleAutoplayCheck(client, message, guildId, session);
+      prepareAutoplay(session);
       requestPlayerUpdate(session, { force: true }).catch(() => {});
 
       return message.reply('Autoplay on.');
     }
 
-    clearAutoplayTimer(session);
+    cancelAutoplay(session, 'disabled');
     requestPlayerUpdate(session, { force: true }).catch(() => {});
     return message.reply('Autoplay off.');
   }

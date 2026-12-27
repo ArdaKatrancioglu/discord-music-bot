@@ -32,6 +32,7 @@ childProcess.spawn = (_binary, args) => {
 };
 
 const { downloadTrack } = require('../src/services/downloadService');
+const { musicDir } = require('../src/core/musicIndex');
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'download-auth-'));
 const projectDirectory = process.cwd();
 process.chdir(directory);
@@ -197,4 +198,106 @@ test('restrictions and provider limits end the request instead of being worked a
     assert.deepEqual(order, ['account'], error);
     assert.equal(failure.providerLimit, providerLimit, error);
   }
+});
+
+// Downloads a link: the title is unknown, so the first run has to report it.
+async function downloadLink(id, { title = 'Real Title', onReport = () => {} } = {}) {
+  const reported = [];
+  const result = await downloadTrack({
+    id,
+    url: `https://www.youtube.com/watch?v=${id}`,
+    onMetadata(metadata) {
+      reported.push(metadata);
+      onReport();
+      return title.replaceAll(' ', '_');
+    }
+  }).catch((error) => ({ error }));
+  return { ...result, reported };
+}
+const line = (id, title = 'Real Title') =>
+  `[bot-metadata] ${JSON.stringify({ id, title, duration: 214, channel: 'Band' })}\n`;
+const prints = () => runs.map(({ args }) => args.includes('--print'));
+const filesOf = (id) => fs.readdirSync(musicDir).filter((file) => file.startsWith(id));
+
+test('one run describes and downloads a link, with the usual sign-in and format', async () => {
+  process.env.USE_COOKIES = 'true';
+  writeCookies();
+  answers = [
+    {
+      stdout: `[info] x: Downloading 1 format(s): 774\r\n${line('linkrun0001', '403 Forbidden')}`,
+      stderr: '[debug] [youtube] Detected YouTube Premium subscription\n'
+    }
+  ];
+  const { reported, filePath } = await downloadLink('linkrun0001');
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0].account, true);
+  assert.equal(runs[0].format, 'bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio');
+  assert.ok(runs[0].args.includes('--no-quiet'), 'progress messages are still needed');
+  assert.deepEqual(
+    [reported.length, reported[0].realId, reported[0].realTitle, reported[0].duration],
+    [1, 'linkrun0001', '403 Forbidden', 214]
+  );
+  assert.equal(path.basename(filePath), 'linkrun0001_Real_Title.webm');
+  assert.deepEqual(filesOf('linkrun0001'), ['linkrun0001_Real_Title.webm']);
+  assert.match(summary(), /auth=account premium=true format=774/);
+});
+
+test('a transfer that fails after the metadata continues with the usual recovery', async () => {
+  process.env.USE_COOKIES = 'true';
+  writeCookies();
+  answers = [{ stdout: line('linkrun0002'), error: 'HTTP Error 403: Forbidden' }];
+  const { reported, filePath } = await downloadLink('linkrun0002');
+  assert.deepEqual(prints(), [true, false], 'the video is described only once');
+  assert.deepEqual(
+    runs.map((run) => run.account),
+    [true, false]
+  );
+  assert.equal(reported.length, 1);
+  assert.equal(path.basename(filePath), 'linkrun0002_Real_Title.webm');
+});
+
+test('a run without usable metadata stops there and leaves no file behind', async () => {
+  delete process.env.USE_COOKIES;
+  for (const answer of [
+    { error: 'Video unavailable' },
+    {},
+    { stdout: '[bot-metadata] {broken\n' },
+    { stdout: line('anothervid1') }
+  ]) {
+    runs = [];
+    answers = [answer];
+    const { error, reported } = await downloadLink('linkrun0003');
+    assert.equal(error.withoutMetadata, true);
+    assert.equal(runs.length, 1);
+    assert.deepEqual(reported, []);
+    assert.deepEqual(filesOf('linkrun0003'), []);
+  }
+});
+
+test('simultaneous requests for a video share one download', async () => {
+  delete process.env.USE_COOKIES;
+  answers = [{ stdout: line('linkrun0004') }];
+  const named = (id) =>
+    downloadTrack({
+      id,
+      titleSan: 'Known',
+      url: `https://www.youtube.com/watch?v=${id}`,
+      filenameTemplate: `${id}_Known.%(ext)s`
+    });
+  const results = await Promise.all([
+    downloadLink('linkrun0004'),
+    downloadLink('linkrun0004'),
+    named('linkrun0004')
+  ]);
+  assert.equal(runs.length, 1);
+  assert.equal(new Set(results.map((result) => result.filePath)).size, 1);
+  assert.deepEqual([results[0].reported.length, results[1].reported.length], [1, 1]);
+
+  // A request that knows the title continues where a link had to give up.
+  runs = [];
+  answers = [{ error: 'Video unavailable' }];
+  const [link, search] = await Promise.all([downloadLink('linkrun0005'), named('linkrun0005')]);
+  assert.equal(link.error.withoutMetadata, true);
+  assert.equal(path.basename(search.filePath), 'linkrun0005_Known.webm');
+  assert.equal(runs.length, 2);
 });

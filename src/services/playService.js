@@ -11,6 +11,7 @@ const {
 const { ensureSession } = require('../core/sessionManager');
 const {
   classifyMetadataError,
+  classifyYouTubeUrl,
   extractYouTubeVideoId,
   fetchMetadataWithFallback
 } = require('../core/youtubeMetadata');
@@ -53,13 +54,16 @@ function uploaderFields(meta) {
   };
 }
 
-async function handlePlayRequest(client, message, query, { receivedAt } = {}) {
-  const trace = createTrace({ receivedAt });
+// With `prefetch`, the track is prepared for an existing session without touching the voice
+// connection or the text channel, and handed to prefetch.deliver() instead of the queue. It is
+// { session, guildId, trace, isCurrent, deliver }; work stops once isCurrent() returns false.
+async function handlePlayRequest(client, message, query, { receivedAt, prefetch } = {}) {
+  const trace = prefetch?.trace || createTrace({ receivedAt });
   trace.event('request_received', {
-    origin: receivedAt === undefined ? 'autoplay' : 'command'
+    origin: prefetch ? 'autoplay-prefetch' : receivedAt === undefined ? 'autoplay' : 'command'
   });
   try {
-    return await processPlayRequest(client, message, query, trace);
+    return await processPlayRequest(client, message, query, trace, prefetch);
   } catch (error) {
     trace.abort('unhandled-error');
     throw error;
@@ -81,7 +85,7 @@ function songMetadata({ duration, ...music }) {
   };
 }
 
-async function processPlayRequest(client, message, query, trace) {
+async function processPlayRequest(client, message, query, trace, prefetch) {
   const requestStartedAt = performance.now();
   // Links are often pasted without https://.
   const queryIsUrl = /^(https?:\/\/|www\.|((music|m)\.)?youtube\.com\/|youtu\.be\/)/i.test(query);
@@ -106,7 +110,9 @@ async function processPlayRequest(client, message, query, trace) {
     id: message.author.id,
     name: message.member?.displayName || message.author.globalName || message.author.username
   };
-  const status = createStatusMessage(message, trace);
+  const status = prefetch
+    ? { show() {}, remove() {} }
+    : createStatusMessage(message, trace);
   // The track is already queued here, so a failure must not fail the request: that would search
   // for and queue the same song a second time.
   function finishStatus(startedImmediately, track) {
@@ -123,46 +129,54 @@ async function processPlayRequest(client, message, query, trace) {
     return handleSpotifyPlaylist(client, message, query);
   }
 
-  let targetGuildId, targetChannelId;
+  let session = prefetch?.session;
+  let targetGuildId = prefetch?.guildId;
+  let targetChannelId;
 
-  if (message.guild) {
-    const vc = message.member?.voice?.channel;
-    if (!vc) {
-      finishPlayRequest({ outcome: 'failure', reason: 'no-voice-channel' });
-      return message.reply('Join a voice channel first.');
+  if (prefetch) endValidation();
+  else {
+    if (message.guild) {
+      const vc = message.member?.voice?.channel;
+      if (!vc) {
+        finishPlayRequest({ outcome: 'failure', reason: 'no-voice-channel' });
+        return message.reply('Join a voice channel first.');
+      }
+
+      targetGuildId = vc.guild.id;
+      targetChannelId = vc.id;
+
+      setBoundVoiceTarget(message.author.id, {
+        guildId: targetGuildId,
+        channelId: targetChannelId
+      });
+    } else {
+      const pref = getBoundVoiceTarget(message.author.id);
+      if (!pref) {
+        finishPlayRequest({ outcome: 'failure', reason: 'no-bound-voice-channel' });
+        return message.reply('Link a voice channel with `!bind` on the server first.');
+      }
+
+      targetGuildId = pref.guildId;
+      targetChannelId = pref.channelId;
     }
 
-    targetGuildId = vc.guild.id;
-    targetChannelId = vc.id;
-
-    setBoundVoiceTarget(message.author.id, {
-      guildId: targetGuildId,
-      channelId: targetChannelId
-    });
-  } else {
-    const pref = getBoundVoiceTarget(message.author.id);
-    if (!pref) {
-      finishPlayRequest({ outcome: 'failure', reason: 'no-bound-voice-channel' });
-      return message.reply('Link a voice channel with `!bind` on the server first.');
+    const guild = client.guilds.cache.get(targetGuildId);
+    if (!guild) {
+      finishPlayRequest({ outcome: 'failure', reason: 'guild-not-found' });
+      return message.reply('This server isn’t available.');
     }
 
-    targetGuildId = pref.guildId;
-    targetChannelId = pref.channelId;
+    endValidation();
+    session = trace.measure('session_init', () =>
+      ensureSession(targetGuildId, targetChannelId, guild.voiceAdapterCreator, trace)
+    );
+    session.lastChannel = message.channel;
+    session.autoplayClient = client;
+    session.autoplayMessage = message;
   }
 
-  const guild = client.guilds.cache.get(targetGuildId);
-  if (!guild) {
-    finishPlayRequest({ outcome: 'failure', reason: 'guild-not-found' });
-    return message.reply('This server isn’t available.');
-  }
-
-  endValidation();
-  const session = trace.measure('session_init', () =>
-    ensureSession(targetGuildId, targetChannelId, guild.voiceAdapterCreator, trace)
-  );
-  session.lastChannel = message.channel;
-  session.autoplayClient = client;
-  session.autoplayMessage = message;
+  const enqueue = (track) =>
+    prefetch ? prefetch.deliver(track) : queueTrackIntoSession(session, targetGuildId, track);
 
   function useCachedTrack(cached, { meta = null, matchSource = 'exact' } = {}) {
     trace.setCacheHit(true);
@@ -198,8 +212,10 @@ async function processPlayRequest(client, message, query, trace) {
       thumbnail: meta?.thumbnail || cached.thumbnail || null,
       requester
     };
+    // Otherwise the player looks for missing lyrics itself once the track starts.
+    if (prefetch && session.lyricsEnabled) prepareLyrics(track, trace).keep(track);
     attachTrace(track, trace);
-    const result = queueTrackIntoSession(session, targetGuildId, track);
+    const result = enqueue(track);
     recordCacheHit({ source: matchSource });
     finishPlayRequest({ outcome: 'success', source: 'cache' });
     finishStatus(result.startedImmediately, track);
@@ -223,7 +239,14 @@ async function processPlayRequest(client, message, query, trace) {
     }
   }
 
-  if (/youtube\.com|youtu\.be/.test(query)) {
+  const linkType = queryIsUrl ? classifyYouTubeUrl(query) : null;
+  if (linkType) {
+    trace.skip('playlist_check', 'known-from-url', { playlist: linkType === 'playlist' });
+    if (linkType === 'playlist') {
+      finishPlayRequest({ outcome: 'delegated', source: 'youtube-playlist' });
+      return handlePlaylist(client, message, query);
+    }
+  } else if (!prefetch && /youtube\.com|youtu\.be/.test(query)) {
     trace.phase('playlist_check');
     try {
       const isPlaylist = await trace.measure(
@@ -343,6 +366,17 @@ async function processPlayRequest(client, message, query, trace) {
     return { meta: songMetadata(track) };
   }
 
+  if (urlVideoId) {
+    // The link names the video, so one yt-dlp run can both describe and download it.
+    const failure = await playFound(null, urlVideoId);
+    if (!failure) return;
+    if (failure.stopped || !failure.withoutMetadata) {
+      finishPlayRequest({ outcome: 'failure', reason: 'download-failed' });
+      status.show('Couldn’t play this track. Try another link.');
+      return;
+    }
+  }
+
   const found = queryIsUrl ? {} : await findOnYouTubeMusic();
   const meta = found.meta || (await fetchFromYouTube(found.reason));
   if (!meta) return;
@@ -356,68 +390,94 @@ async function processPlayRequest(client, message, query, trace) {
   finishPlayRequest({ outcome: 'failure', reason: 'download-failed' });
   status.show('Couldn’t play this track. Try another link.');
 
-  // Queues the found video. Returns the error when its audio could not be prepared.
-  async function playFound(meta) {
-    const id = meta.title;
-    const title = meta.id;
-    const url = meta.url;
-    const titleSan = sanitizeTitle(title);
-    const filenameTemplate = `${id}_${titleSan}.%(ext)s`;
-
-    trace.setTrack({ id, titleSan });
-    const cached = trace.measure(
-      'cache_lookup',
-      () => getTrackFromCache({ id, titleSan }),
-      (found) => ({ cache: found ? 'hit' : 'miss' }),
-      { lookup: 'after-metadata' }
-    );
-    if (cached) {
-      useCachedTrack(cached, { meta });
-      return null;
+  // Queues a video, which is described either by `found` or, for a video ID alone, by the download
+  // itself. Returns the error when its audio could not be prepared.
+  async function playFound(found, id = found.title) {
+    // Known once the video is described: { meta, titleSan, videoTrack, musicMetadata, lyrics }.
+    let video = null;
+    if (found) {
+      const titleSan = sanitizeTitle(found.id);
+      trace.setTrack({ id, titleSan });
+      const cached = trace.measure(
+        'cache_lookup',
+        () => getTrackFromCache({ id, titleSan }),
+        (track) => ({ cache: track ? 'hit' : 'miss' }),
+        { lookup: 'after-metadata' }
+      );
+      if (cached) {
+        useCachedTrack(cached, { meta: found });
+        return null;
+      }
+    } else {
+      trace.setTrack({ id });
+      trace.skip('external_search', 'url-request');
     }
 
-    status.show('Preparing the track…');
     trace.phase('audio');
     const dlStart = performance.now();
     const generationAtStart = session.downloadGeneration || 0;
+    const wasStopped = () => (session.downloadGeneration || 0) !== generationAtStart;
+    const isObsolete = () => wasStopped() || Boolean(prefetch && !prefetch.isCurrent());
     const endAudioReady = trace.start('audio_ready');
     let downloadAttempts = 0;
-    // A search result is already complete. Otherwise look it up while the audio downloads.
-    if (meta.music) trace.skip('music_enrichment', 'music-search');
-    // Nothing awaits it until then, so a failure must be handled here; the track plays without it.
-    const musicMetadata =
-      meta.music ||
-      musicResolver.resolve({ id, duration: meta.duration || null }, { trace }).catch((error) => {
-        console.warn('[YouTube Music] Lookup failed:', error?.message);
-        return null;
-      });
-    // The library entry, apart from the file. Lyrics are searched for with the same metadata.
-    const videoTrack = {
-      id,
-      title,
-      videoTitle: meta.realTitle || title,
-      titleSan,
-      url,
-      duration: meta.duration || null,
-      displayTitle: meta.realTitle || title,
-      thumbnail: meta.thumbnail || null,
-      ...uploaderFields(meta)
-    };
-    const lyrics =
-      session.lyricsEnabled &&
-      prepareLyrics(
-        Promise.resolve(musicMetadata).then((music) =>
-          applyMusicMetadata(normalizeTrack(videoTrack), music)
-        ),
-        trace
-      );
+
+    // Looks up everything else about the video while its audio downloads.
+    function describe(meta) {
+      status.show('Preparing the track…');
+      const title = meta.id;
+      const titleSan = sanitizeTitle(title);
+      // A search result is already complete.
+      if (meta.music) trace.skip('music_enrichment', 'music-search');
+      // Nothing awaits it until then, so a failure must be handled here; the track plays without it.
+      const musicMetadata =
+        meta.music ||
+        musicResolver.resolve({ id, duration: meta.duration || null }, { trace }).catch((error) => {
+          console.warn('[YouTube Music] Lookup failed:', error?.message);
+          return null;
+        });
+      // The library entry, apart from the file. Lyrics are searched for with the same metadata.
+      const videoTrack = {
+        id,
+        title,
+        videoTitle: meta.realTitle || title,
+        titleSan,
+        url: meta.url,
+        duration: meta.duration || null,
+        displayTitle: meta.realTitle || title,
+        thumbnail: meta.thumbnail || null,
+        ...uploaderFields(meta)
+      };
+      const lyrics =
+        session.lyricsEnabled &&
+        prepareLyrics(
+          Promise.resolve(musicMetadata).then((music) =>
+            applyMusicMetadata(normalizeTrack(videoTrack), music)
+          ),
+          trace
+        );
+      video = { meta, titleSan, videoTrack, musicMetadata, lyrics };
+      return titleSan;
+    }
+    if (found) describe(found);
 
     try {
       const result = await downloadTrack({
         id,
-        titleSan,
-        url,
-        filenameTemplate,
+        ...(video
+          ? {
+            url: video.meta.url,
+            titleSan: video.titleSan,
+            filenameTemplate: `${id}_${video.titleSan}.%(ext)s`
+          }
+          : {
+            url: `https://www.youtube.com/watch?v=${id}`,
+            onMetadata(meta) {
+              trace.record('metadata', performance.now() - dlStart, {
+                included_in: 'audio_ready'
+              });
+              return describe(meta);
+            }
+          }),
         trace,
         onRetry: ({ failedAttempt }) => {
           console.warn('[Download Retry]', failedAttempt);
@@ -457,12 +517,13 @@ async function processPlayRequest(client, message, query, trace) {
         usedCookieFallback: result.attemptHistory.slice(1).some((attempt) => attempt.useCookies)
       });
 
-      if ((session.downloadGeneration || 0) !== generationAtStart) {
+      if (wasStopped()) {
         finishPlayRequest({ outcome: 'cancelled', reason: 'session-stopped-during-download' });
         status.remove();
         return null;
       }
 
+      const { meta, videoTrack, musicMetadata, lyrics } = video;
       trace.phase('music_metadata');
       const libraryTrack = applyMusicMetadata(
         normalizeTrack({ ...videoTrack, filePath: result.filePath }),
@@ -491,14 +552,15 @@ async function processPlayRequest(client, message, query, trace) {
       };
       if (lyrics) lyrics.keep(track);
 
-      if ((session.downloadGeneration || 0) !== generationAtStart) {
-        finishPlayRequest({ outcome: 'cancelled', reason: 'session-stopped-during-metadata' });
+      if (isObsolete()) {
+        const reason = wasStopped() ? 'session-stopped-during-metadata' : 'prefetch-obsolete';
+        finishPlayRequest({ outcome: 'cancelled', reason });
         status.remove();
         return null;
       }
 
       attachTrace(track, trace);
-      const queueResult = queueTrackIntoSession(session, targetGuildId, track);
+      const queueResult = enqueue(track);
       finishPlayRequest({ outcome: 'success', source: 'download' });
 
       finishStatus(queueResult.startedImmediately, track);
@@ -510,6 +572,8 @@ async function processPlayRequest(client, message, query, trace) {
         attempts: downloadAttempts,
         error: e.classification || 'unknown'
       });
+      // The video is looked up separately next, and that download is the one that counts.
+      if (e.withoutMetadata && !e.providerLimit && !isObsolete()) return { withoutMetadata: true };
       recordDownloadPipeline({
         success: false,
         durationMs: performance.now() - dlStart,
@@ -525,11 +589,10 @@ async function processPlayRequest(client, message, query, trace) {
       console.error('------------------');
 
       // Searching for another upload would only add requests while YouTube limits them.
-      const stopped = (session.downloadGeneration || 0) !== generationAtStart;
-      return { stopped: stopped || Boolean(e.providerLimit) };
+      return { stopped: isObsolete() || Boolean(e.providerLimit) };
     } finally {
       // Keeps nothing for a track that never reached the library.
-      if (lyrics) lyrics.discard();
+      if (video?.lyrics) video.lyrics.discard();
     }
   }
 }

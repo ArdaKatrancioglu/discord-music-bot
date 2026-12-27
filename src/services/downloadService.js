@@ -6,12 +6,22 @@ const { resolveBinary, ffmpegPath, ytDlpPath } = require('../core/binaries');
 const { musicDir } = require('../core/musicIndex');
 const { MEDIA_FILE_PATTERN } = require('../core/libraryPaths');
 const { observeYtDlp } = require('../core/ytDlpTiming');
+const { describeVideo } = require('../core/youtubeMetadata');
 const { noteRejection, readSession, reportSession } = require('../core/youtubeSession');
 const { NOOP_TRACE } = require('./perfService');
 
 const AUDIO_ONLY_FORMAT = 'bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio';
 const ANY_AUDIO_FORMAT = 'bestaudio*/best*[acodec!=none]/best';
 const LOW_BANDWIDTH_AUDIO_FORMAT = 'worstaudio*/worst*[acodec!=none]/worst';
+
+// yt-dlp prints this line once a format is chosen, before the audio transfer begins. It contains
+// only the fields describeVideo() reads, so no signed media URLs.
+const METADATA_LINE = /^\[bot-metadata\] (.*)\r?\n/m;
+const METADATA_TEMPLATE =
+  'before_dl:[bot-metadata] %(.{id,title,webpage_url,duration,artist,creator,uploader,channel,' +
+  'channel_id,channel_url,uploader_url,album,thumbnail})j';
+// Stands in for the title in the filename until the title is known.
+const INCOMING = 'incoming';
 
 const DOWNLOAD_STRATEGIES = {
   preferredAudio: {
@@ -151,6 +161,7 @@ function runYtDlpDownload({
   alternateClients = false,
   outputDir = musicDir,
   useCookies,
+  onMetadata,
   trace = NOOP_TRACE,
   attempt = 1
 }) {
@@ -186,6 +197,8 @@ function runYtDlpDownload({
     }
 
     if (format) dlArgs.push('-f', format);
+    // --print alone would silence the progress messages.
+    if (onMetadata) dlArgs.push('--no-quiet', '--print', METADATA_TEMPLATE);
     dlArgs.push('-o', path.join(outputDir, filenameTemplate), url);
 
     // Keep cookies disabled by default while using POT provider.
@@ -207,9 +220,20 @@ function runYtDlpDownload({
 
     let stderrData = '';
     let stdoutData = '';
+    let metadataPending = Boolean(onMetadata);
 
     dl.stdout.on('data', (data) => {
       stdoutData += data.toString();
+      const line = metadataPending && METADATA_LINE.exec(stdoutData);
+      if (!line) return;
+      metadataPending = false;
+      // Error messages are searched for in this output; a song title must not look like one.
+      stdoutData = stdoutData.replace(line[0], () => '');
+      try {
+        onMetadata(describeVideo(JSON.parse(line[1])));
+      } catch (error) {
+        console.warn('[Download] Could not use the metadata of the download:', error?.message);
+      }
     });
 
     dl.stderr.on('data', (data) => {
@@ -251,6 +275,12 @@ function findDownloadedFile({ id, titleSan }) {
       MEDIA_FILE_PATTERN.test(file) &&
       fs.statSync(path.join(musicDir, file)).size > 0
   );
+}
+
+function removeIncoming(id) {
+  for (const file of fs.readdirSync(musicDir)) {
+    if (file.startsWith(`${id}_${INCOMING}.`)) fs.rmSync(path.join(musicDir, file), { force: true });
+  }
 }
 
 // Signed media URLs and tokens can belong to the account, so they must not reach the log.
@@ -326,13 +356,58 @@ async function callAttemptCallback(callback, payload) {
   }
 }
 
-async function downloadTrack({
+// Runs in progress, by video ID. Requests for the same video share one.
+const activeDownloads = new Map();
+
+// Downloads a video under the given title. With `onMetadata` instead of a title, the first run also
+// reports the video's metadata before the audio transfer, and the callback returns the title for
+// the filename. When that run ends without metadata, the error has `withoutMetadata` set and the
+// video has to be looked up separately; no other strategy is tried until then.
+async function downloadTrack(options) {
+  const { id, onMetadata } = options;
+  const active = activeDownloads.get(id);
+  if (!active) {
+    const run = { metadata: null, listeners: [], reportsMetadata: Boolean(onMetadata) };
+    const report = (metadata) => {
+      const titleSan = onMetadata(metadata);
+      run.metadata = metadata;
+      for (const listener of run.listeners) listener(metadata);
+      return titleSan;
+    };
+    run.result = runDownloadPlan({ ...options, onMetadata: onMetadata && report });
+    activeDownloads.set(id, run);
+    try {
+      return await run.result;
+    } finally {
+      activeDownloads.delete(id);
+    }
+  }
+
+  if (onMetadata && !active.reportsMetadata) {
+    await active.result.catch(() => {});
+    throw { code: 0, withoutMetadata: true, stderrData: 'Shared a download without metadata.' };
+  }
+  if (onMetadata) {
+    if (active.metadata) onMetadata(active.metadata);
+    else active.listeners.push(onMetadata);
+  }
+  try {
+    return await active.result;
+  } catch (error) {
+    // This request knows the title already, so it can continue where the other one gave up.
+    if (onMetadata || !error.withoutMetadata || error.providerLimit) throw error;
+    return downloadTrack(options);
+  }
+}
+
+async function runDownloadPlan({
   id,
   titleSan,
   url,
   filenameTemplate,
   onRetry,
   onAttempt,
+  onMetadata,
   trace = NOOP_TRACE
 }) {
   const attempts = [];
@@ -346,6 +421,9 @@ async function downloadTrack({
   let fallbackReason = accountFirst && !session.usable ? `cookies-${session.reason}` : null;
   let lastError = null;
   let successfulAttempt = null;
+  let titleKnown = !onMetadata;
+  // The leftovers of an interrupted run could be in another format.
+  if (!titleKnown) removeIncoming(id);
 
   for (let index = 0; index < plan.length; index++) {
     const { strategyKey, strategy, useCookies } = plan[index];
@@ -353,13 +431,22 @@ async function downloadTrack({
     const auth = useCookies ? 'account' : 'anonymous';
     const started = performance.now();
     const details = { process: 'download', attempt: index + 1 };
+    const incoming = !titleKnown;
 
     try {
       const output = await runYtDlpDownload({
         trace,
         attempt: index + 1,
         url,
-        filenameTemplate,
+        filenameTemplate: incoming ? `${id}_${INCOMING}.%(ext)s` : filenameTemplate,
+        onMetadata:
+          incoming &&
+          ((metadata) => {
+            if (metadata.realId !== id) throw new Error('metadata of another video');
+            titleSan = onMetadata(metadata);
+            filenameTemplate = `${id}_${titleSan}.%(ext)s`;
+            titleKnown = true;
+          }),
         format: strategy.format,
         alternateClients: strategy.alternateClients,
         useCookies,
@@ -369,7 +456,14 @@ async function downloadTrack({
       });
       const file = trace.measure(
         'filesystem',
-        () => findDownloadedFile({ id, titleSan }),
+        () => {
+          if (!incoming) return findDownloadedFile({ id, titleSan });
+          const found = titleKnown && findDownloadedFile({ id, titleSan: INCOMING });
+          if (!found) return null;
+          const named = `${id}_${titleSan}${path.extname(found)}`;
+          fs.renameSync(path.join(musicDir, found), path.join(musicDir, named));
+          return named;
+        },
         (found) => ({ found: Boolean(found) }),
         { op: 'find-output', ...details }
       );
@@ -432,6 +526,7 @@ async function downloadTrack({
       fallbackReason = attempt.classification;
       attempts.push(attempt);
       attemptHistory.push(attempt);
+      if (incoming) removeIncoming(id);
       await callAttemptCallback(onAttempt, attempt);
       console.warn(
         `[Download Recovery] ${attempt.strategy} (${auth}) failed (${attempt.classification}, code ${attempt.code}): ${attempt.message}`
@@ -455,6 +550,8 @@ async function downloadTrack({
         if (providerLimit || (attempt.classification === 'restricted' && !accountCanHelp)) break;
       }
 
+      if (!titleKnown) break;
+
       const nextAttempt = plan
         .slice(index + 1)
         .find((next) => !(next.useCookies && sessionRejected));
@@ -475,7 +572,7 @@ async function downloadTrack({
 
   const file = trace.measure(
     'filesystem',
-    () => findDownloadedFile({ id, titleSan }),
+    () => (titleKnown ? findDownloadedFile({ id, titleSan }) : null),
     (found) => ({ found: Boolean(found) }),
     { op: 'confirm-output', process: 'download' }
   );
@@ -493,6 +590,7 @@ async function downloadTrack({
       stderrData: diagnostic || 'Downloaded file not found after yt-dlp reported success.',
       stdoutData: redact(lastError?.stdoutData),
       providerLimit,
+      withoutMetadata: !titleKnown,
       attempts,
       attemptHistory
     };

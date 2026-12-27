@@ -49,6 +49,8 @@ async function handlePlaylist(client, message, url) {
     return message.reply('Couldn’t load this playlist. Try another link.');
   }
 
+  if (!list.length) return message.reply('This playlist is empty.');
+
   notify(message, `Playlist ready · ${list.length} tracks`);
 
   const pushFn = async (track) => {

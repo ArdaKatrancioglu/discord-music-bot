@@ -29,15 +29,16 @@ test('new download immediately persists normalized metadata and queues the origi
     mock('src/services/cacheSearchService.js', { indexCachedTrack: async (track) => { indexedTrack = track; }, searchCachedMusic: async () => ({ track: null }) });
     mock('src/services/playlistService.js', { detectIfPlaylist: async () => false });
     mock('src/services/spotifyPlaylistService.js', { isSpotifyPlaylistUrl: () => false });
-    mock('src/core/youtubeMetadata.js', { extractYouTubeVideoId: () => 'bpOSxM0rNPM', classifyMetadataError: () => 'error', fetchMetadataWithFallback: async () => ({ metadata: {
+    mock('src/core/youtubeMetadata.js', { extractYouTubeVideoId: () => 'bpOSxM0rNPM', classifyYouTubeUrl: () => 'video', classifyMetadataError: () => 'error' });
+    const metadata = {
       title: 'bpOSxM0rNPM', id: 'Artist - Song (Official Video)', realTitle: 'Artist - Song (Official Video)', duration: 20, artist: 'Unverified channel',
       uploader: 'Label', uploaderId: 'UCquSzziknW9cCHL-V_Zt8Vg', uploaderUrl: 'https://www.youtube.com/channel/UCquSzziknW9cCHL-V_Zt8Vg',
       url: 'https://youtube.com/watch?v=bpOSxM0rNPM'
-    } }) });
+    };
     const filePath = path.join(path.dirname(process.env.MUSIC_INDEX_PATH), 'music', 'original.webm');
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     fs.writeFileSync(filePath, 'audio');
-    mock('src/services/downloadService.js', { downloadTrack: async () => ({ filePath, attemptHistory: [] }) });
+    mock('src/services/downloadService.js', { downloadTrack: async ({ onMetadata }) => { onMetadata(metadata); return { filePath, attemptHistory: [] }; } });
     const music = require(path.join(root, 'src/core/youtubeMusicMetadata.js'));
     mock('src/core/youtubeMusicMetadata.js', { ...music, YouTubeMusicResolver: class { async resolve() { return { title: 'Song', artist: 'Artist', album: 'Album', year: 2020, musicId: 'audio-track', artists: [{ name: 'Artist', id: 'UCartist' }], artworkUrl: null }; } } });
     const { handlePlayRequest } = require(path.join(root, 'src/services/playService.js'));

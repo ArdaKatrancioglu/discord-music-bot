@@ -585,13 +585,13 @@ async function handlePlayerInteraction(interaction) {
     require('./lyricsService').wakeLyricsWorker(session);
     await requestPlayerUpdate(session, { force: true });
   } else if (action === 'autoplay') {
-    const { clearAutoplayTimer, scheduleAutoplayCheck } = require('./autoplaySchedulerService');
+    const { cancelAutoplay, prepareAutoplay } = require('./autoplaySchedulerService');
     session.autoplay = !session.autoplay;
     if (session.autoplay) {
       session.autoplayClient = session.autoplayClient || interaction.client;
-      scheduleAutoplayCheck(session.autoplayClient, session.autoplayMessage, guildId, session);
+      prepareAutoplay(session);
     } else {
-      clearAutoplayTimer(session);
+      cancelAutoplay(session, 'disabled');
     }
     await requestPlayerUpdate(session, { force: true });
   }

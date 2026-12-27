@@ -6,11 +6,15 @@ const {
   StreamType
 } = require('@discordjs/voice');
 
+const { performance } = require('perf_hooks');
 const { shuffle } = require('../utils/titleUtils');
 const { openOpusStream } = require('./opusPassthrough');
 const {
-  clearAutoplayTimer,
-  scheduleAutoplayCheck
+  cancelAutoplay,
+  discardOutdatedAutoplay,
+  noteAutoplayStarted,
+  prepareAutoplay,
+  takeAutoplayTrack
 } = require('../services/autoplaySchedulerService');
 const { startLyricsWorker, stopLyricsWorker } = require('../services/lyricsService');
 const { recordPlaybackEnd, recordPlaybackStart } = require('../services/analyticsService');
@@ -67,7 +71,7 @@ function scheduleIdleDisconnect(guildId, session) {
       // The channel may have disappeared while the idle timer was pending.
     }
 
-    clearAutoplayTimer(activeSession);
+    cancelAutoplay(activeSession, 'disconnected');
     clearIdleDisconnectTimer(activeSession);
     retainPlayerUiState(guildId, activeSession);
 
@@ -94,7 +98,7 @@ async function disconnectIfChannelEmpty(guildId, guild) {
   const nonBotMembers = voiceChannel.members.filter((member) => !member.user?.bot);
   if (nonBotMembers.size > 0) return false;
 
-  clearAutoplayTimer(session);
+  cancelAutoplay(session, 'disconnected');
   clearIdleDisconnectTimer(session);
   session.disconnecting = true;
   retainPlayerUiState(guildId, session);
@@ -124,7 +128,13 @@ function attachPlayerEvents(guildId) {
   if (!session || session._eventsAttached) return;
 
   session._eventsAttached = true;
+  // Also reported when playback resumes; preparing the same track twice is ruled out there.
+  session.player.on(AudioPlayerStatus.Playing, () => {
+    noteAutoplayStarted(session);
+    prepareAutoplay(session);
+  });
   session.player.on(AudioPlayerStatus.Idle, () => {
+    session.playbackEndedAt = performance.now();
     recordPlaybackEnd(session, 'completed');
     playNext(guildId);
   });
@@ -180,6 +190,7 @@ function createSession(guildId, channelId, adapterCreator, trace) {
 
     autoplay: false,
     autoplayInProgress: false,
+    autoplayNext: null,
     autoplayLookaheadSeconds: 60,
     autoplayTimer: null,
     autoplayClient: null,
@@ -291,8 +302,12 @@ async function startNextTrack(guildId) {
   }
 
   if (!session.queue.length && !(session.looping && session.currentTrack)) {
+    const prepared = takeAutoplayTrack(session);
+    if (prepared) session.queue.push(prepared);
+  }
+
+  if (!session.queue.length && !(session.looping && session.currentTrack)) {
     session.currentTrack = null;
-    clearAutoplayTimer(session);
 
     const { requestPlayerUpdate, stopPlayerUiUpdater } = require('../services/playerUiService');
     stopPlayerUiUpdater(session);
@@ -344,9 +359,7 @@ async function startNextTrack(guildId) {
     ].slice(0, limit);
   }
 
-  clearAutoplayTimer(session);
-
-  scheduleAutoplayCheck(session.autoplayClient, session.autoplayMessage, guildId, session);
+  discardOutdatedAutoplay(session);
 
   try {
     if (typeof track.filePath !== 'string' || !track.filePath) {
@@ -393,7 +406,7 @@ function destroyAllConnections() {
   for (const [, session] of sessions.entries()) {
     recordPlaybackEnd(session, 'shutdown');
     cancelQueuedTraces(session.queue, 'shutdown');
-    clearAutoplayTimer(session);
+    cancelAutoplay(session, 'shutdown');
     clearIdleDisconnectTimer(session);
     session.lyricsEnabled = false;
     stopLyricsWorker(session);

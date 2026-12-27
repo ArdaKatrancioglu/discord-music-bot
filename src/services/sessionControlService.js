@@ -1,6 +1,6 @@
 // sessionControlService.js
 
-const { clearAutoplayTimer } = require('./autoplaySchedulerService');
+const { cancelAutoplay } = require('./autoplaySchedulerService');
 const { clearIdleDisconnectTimer } = require('../core/sessionManager');
 const { stopLyricsWorker, wakeLyricsWorker } = require('./lyricsService');
 const { recordPlaybackEnd } = require('./analyticsService');
@@ -38,7 +38,7 @@ function resumeSession(session) {
 
 function stopSession(session) {
   recordPlaybackEnd(session, 'stopped');
-  clearAutoplayTimer(session);
+  cancelAutoplay(session, 'stopped');
   clearIdleDisconnectTimer(session);
   stopLyricsWorker(session);
   cancelQueuedTraces(session.queue, 'session-stopped');

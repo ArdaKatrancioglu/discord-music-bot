@@ -214,6 +214,12 @@ project/
 - Uses local SQLite FTS5 BM25 and character trigram retrieval, followed by field-aware
   RapidFuzz scoring. Search synchronizes metadata updates and removals automatically.
 - `npm run rebuild:search` rebuilds the derived `data/cache/search.sqlite` index and cleans obsolete files.
+- Links to a single video need one `yt-dlp` run, which describes the video before it transfers the
+  audio. If that run reports nothing, the video is looked up and downloaded separately as before.
+  Only links that do not show whether they are a playlist, such as `watch?v=…&list=…`, are checked.
+- Autoplay prepares the next song, including its lyrics, as soon as a song starts and the queue is
+  empty, at most one song ahead. Queued songs always play first. A failed preparation is repeated
+  once, about 60 seconds before the song ends.
 - Autoplay excludes exact recent-history matches and uses lexical similarity for diversity.
   `AUTOPLAY_LEXICAL_REJECT_THRESHOLD` (default `0.93`) and
   `AUTOPLAY_LEXICAL_PENALTY_START` (default `0.83`) control its existing diversity behavior.
@@ -248,6 +254,10 @@ docker logs discord-music-bot 2>&1 | grep -E 'PERF.*status=(failed|cancelled)'
 - `metadata` includes the YouTube search for text requests because yt-dlp does both in one
   process. `audio_ready` covers all download attempts. `discord_status` is how
   long Discord took to answer; updates that became outdated meanwhile are not sent.
+- Autoplay adds `autoplay_discovery` (choosing the song), `autoplay_prefetch` (total preparation,
+  with `cache=hit|miss` and `ready_before_end`), `autoplay_transition` (silence between the previous
+  song and the autoplay song) and `autoplay_invalidated` (a prepared song that was not used, with the
+  `reason`). `docker logs discord-music-bot 2>&1 | grep 'PERF.*autoplay_'` lists them.
 - yt-dlp runs are broken down using the output they already print. Each line has
   `process=metadata|download` and `attempt=N`, and appears when that run ends or as it happens:
   - `process_spawn`, `process_first_output`, `process_startup` (launch until extraction starts)

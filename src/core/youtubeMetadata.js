@@ -51,10 +51,53 @@ function extractYouTubeVideoId(value) {
   }
 }
 
+// 'video' or 'playlist' when the link alone decides it, or null when YouTube has to be asked:
+// a video opened from a list or mix, a channel, a private list, or any other kind of page.
+function classifyYouTubeUrl(value) {
+  if (typeof value !== 'string') return null;
+  try {
+    const url = new URL(/^https?:\/\//i.test(value) ? value : `https://${value}`);
+    const hostname = url.hostname.toLowerCase().replace(/^(?:www|m|music)\./, '');
+    const isWatchPage = hostname === 'youtube.com' && url.pathname === '/watch';
+    if (hostname !== 'youtube.com' && hostname !== 'youtu.be') return null;
+    if (hostname === 'youtube.com' && url.pathname === '/playlist') {
+      const list = url.searchParams.get('list') || '';
+      return !url.searchParams.has('v') && /^(?:PL|OLAK5uy_)[\w-]{10,}$/.test(list)
+        ? 'playlist'
+        : null;
+    }
+    if (url.searchParams.has('list') || !extractYouTubeVideoId(value)) return null;
+    return url.searchParams.has('v') && !isWatchPage ? null : 'video';
+  } catch {
+    return null;
+  }
+}
+
 function readMetadataResult(output) {
   const [line] = output.trim().split('\n');
   if (!line) throw new Error('YouTube returned no video.');
   return JSON.parse(line);
+}
+
+// yt-dlp's description of a video in the shape the play pipeline uses.
+function describeVideo(json) {
+  return {
+    id: json.title,
+    title: json.id,
+
+    url: json.webpage_url || `https://www.youtube.com/watch?v=${json.id}`,
+    duration: json.duration || null,
+
+    realId: json.id,
+    realTitle: json.title,
+    artist: json.artist || json.creator || null,
+    uploader: json.uploader || json.channel || null,
+    // uploader_id is a handle nowadays; only channel_id identifies the channel.
+    uploaderId: isChannelId(json.channel_id) ? json.channel_id : null,
+    uploaderUrl: json.channel_url || json.uploader_url || null,
+    album: json.album || null,
+    thumbnail: json.thumbnail || null
+  };
 }
 
 function fetchMetadata(
@@ -113,23 +156,7 @@ function fetchMetadata(
           details
         );
 
-        resolve({
-          id: json.title,
-          title: json.id,
-
-          url: json.webpage_url || `https://www.youtube.com/watch?v=${json.id}`,
-          duration: json.duration || null,
-
-          realId: json.id,
-          realTitle: json.title,
-          artist: json.artist || json.creator || null,
-          uploader: json.uploader || json.channel || null,
-          // uploader_id is a handle nowadays; only channel_id identifies the channel.
-          uploaderId: isChannelId(json.channel_id) ? json.channel_id : null,
-          uploaderUrl: json.channel_url || json.uploader_url || null,
-          album: json.album || null,
-          thumbnail: json.thumbnail || null
-        });
+        resolve(describeVideo(json));
       } catch (e) {
         reject(e);
       }
@@ -202,6 +229,8 @@ async function fetchMetadataWithFallback(
 
 module.exports = {
   classifyMetadataError,
+  classifyYouTubeUrl,
+  describeVideo,
   extractYouTubeVideoId,
   fetchMetadata,
   fetchMetadataWithFallback,

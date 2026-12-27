@@ -2,6 +2,10 @@ const { sessions } = require('../../core/sessionManager');
 const { resolveGuildIdForBoundAwareCommand } = require('../../services/messageContextService');
 const { skipSession } = require('../../services/sessionControlService');
 const { findNextAutoplayTrack } = require('../../services/autoplayRuntimeService');
+const {
+  isAutoplayPrepared,
+  isAutoplayPreparing
+} = require('../../services/autoplaySchedulerService');
 const { handlePlayRequest } = require('../../services/playService');
 const { notify } = require('../../services/statusMessageService');
 
@@ -22,6 +26,8 @@ module.exports = {
     if (!session.currentTrack) {
       if (session.autoplay && session.queue.length === 0 && session.lastAutoplayReferenceTrack) {
         notify(message, 'Finding the next song…');
+        // It starts by itself as soon as it is ready.
+        if (isAutoplayPreparing(session)) return;
 
         const next = await findNextAutoplayTrack(session);
 
@@ -35,12 +41,15 @@ module.exports = {
       return message.reply('Nothing to skip.');
     }
 
+    const preparedNext = isAutoplayPrepared(session);
     const skipped = skipSession(session);
 
     notify(message, `Skipped · ${skipped || 'Track'}`);
 
-    if (session.autoplay && session.queue.length === 0) {
+    // The player continues with a prepared song by itself.
+    if (session.autoplay && session.queue.length === 0 && !preparedNext) {
       notify(message, 'Finding the next song…');
+      if (isAutoplayPreparing(session)) return;
 
       const next = await findNextAutoplayTrack(session);
 

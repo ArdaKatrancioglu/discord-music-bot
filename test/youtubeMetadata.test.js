@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
+  classifyYouTubeUrl,
   extractYouTubeVideoId,
   fetchMetadataWithFallback,
   readMetadataResult
@@ -63,4 +64,44 @@ test('extractYouTubeVideoId supports common YouTube URL formats', () => {
 test('readMetadataResult reads the first video and reports an empty answer', () => {
   assert.equal(readMetadataResult('{"id":"video-one"}\n{"id":"video-two"}\n').id, 'video-one');
   assert.throws(() => readMetadataResult('\n'), /no video/);
+});
+
+test('classifyYouTubeUrl decides only what the link itself shows', () => {
+  const id = 'D9G1VOjN_84';
+  const list = 'PLabcdefghijklmnop';
+  const cases = {
+    video: [
+      `https://www.youtube.com/watch?v=${id}`,
+      `https://www.youtube.com/watch?v=${id}&t=42s&index=3`,
+      `https://music.youtube.com/watch?v=${id}&si=abc`,
+      `m.youtube.com/watch?v=${id}`,
+      `https://youtu.be/${id}?si=abc`,
+      `https://youtube.com/shorts/${id}`,
+      `https://www.youtube.com/live/${id}`
+    ],
+    playlist: [
+      `https://www.youtube.com/playlist?list=${list}&si=x`,
+      'https://music.youtube.com/playlist?list=OLAK5uy_abcdefghijklmnop'
+    ],
+    null: [
+      `https://www.youtube.com/watch?v=${id}&list=${list}`,
+      `https://www.youtube.com/watch?v=${id}&list=RD${id}`,
+      `https://youtu.be/${id}?list=${list}`,
+      `https://www.youtube.com/playlist?v=${id}&list=${list}`,
+      'https://www.youtube.com/playlist?list=WL',
+      `https://www.youtube.com/playlist?list=RD${id}`,
+      `https://www.youtube.com/embed/videoseries?list=${list}`,
+      `https://www.youtube.com/@channel?v=${id}`,
+      'https://www.youtube.com/@channel/videos',
+      'https://www.youtube.com/watch?v=short',
+      `https://example.com/watch?v=${id}`,
+      `https://notyoutube.com/watch?v=${id}`,
+      'a song about youtube.com',
+      '',
+      null
+    ]
+  };
+  for (const [expected, urls] of Object.entries(cases)) {
+    for (const url of urls) assert.equal(String(classifyYouTubeUrl(url)), expected, String(url));
+  }
 });
