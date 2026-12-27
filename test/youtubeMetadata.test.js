@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const {
   extractYouTubeVideoId,
   fetchMetadataWithFallback,
-  selectMetadataResult
+  readMetadataResult
 } = require('../src/core/youtubeMetadata');
 
 test('metadata falls back from cookieless to cookies and records both attempts', async () => {
@@ -60,15 +60,7 @@ test('extractYouTubeVideoId supports common YouTube URL formats', () => {
   assert.equal(extractYouTubeVideoId('not a URL'), null);
 });
 
-test('selectMetadataResult skips video IDs rejected by repeated queries', () => {
-  const output = [
-    JSON.stringify({ id: 'first-id', title: 'First result' }),
-    JSON.stringify({ id: 'second-id', title: 'Second result' })
-  ].join('\n');
-
-  assert.equal(selectMetadataResult(output, new Set(['first-id'])).id, 'second-id');
-  assert.throws(
-    () => selectMetadataResult(output, new Set(['first-id', 'second-id'])),
-    /no alternative results/
-  );
+test('readMetadataResult reads the first video and reports an empty answer', () => {
+  assert.equal(readMetadataResult('{"id":"video-one"}\n{"id":"video-two"}\n').id, 'video-one');
+  assert.throws(() => readMetadataResult('\n'), /no video/);
 });

@@ -19,6 +19,7 @@
     "rebuild:search": "node scripts/rebuild-search.js",
     "migrate:layout": "node scripts/migrate-layout.js",
     "regression:lyrics": "node scripts/lyrics-regression.js",
+    "compare:search": "node scripts/compare-search.js",
     "check:lyrics-live": "node scripts/lyrics-live-check.js"
   },
   "keywords": [],

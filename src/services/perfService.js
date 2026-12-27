@@ -17,6 +17,8 @@ const NOOP_TRACE = Object.freeze({
   unavailable: noop,
   measure: (_stage, operation) => operation(),
   setCacheHit: noop,
+  setSearch: noop,
+  countRequest: noop,
   setTrack: noop,
   markQueued: noop,
   markDequeued: noop,
@@ -70,6 +72,8 @@ class PlayTrace {
     this.receivedAt = receivedAt ?? now();
     this.trackId = null;
     this.cacheHit = null;
+    this.search = null;
+    this.requests = 0;
     this.queuedAt = null;
     this.immediate = null;
     this.queueWaitMs = null;
@@ -138,6 +142,16 @@ class PlayTrace {
     this.cacheHit = hit;
   }
 
+  // Which provider answered a text request, and why it was not YouTube Music.
+  setSearch(search) {
+    this.search = search;
+  }
+
+  // One API call or yt-dlp process. Requests sent after playback starts are not included.
+  countRequest() {
+    this.requests++;
+  }
+
   setTrack(track) {
     this.trackId = track?.id || track?.titleSan || null;
   }
@@ -164,6 +178,7 @@ class PlayTrace {
     this.write(
       `[PERF][${this.id}] SUMMARY total=${formatMs(total)}ms outcome=${outcome}` +
         ` cache_hit=${this.cacheHit ?? 'unknown'}` +
+        formatDetails({ ...this.search, external_requests: this.requests }) +
         (this.immediate === null ? '' : ` playback=${this.immediate ? 'immediate' : 'queued'}`) +
         (waited
           ? ` queue_wait=${formatMs(this.queueWaitMs)}ms` +

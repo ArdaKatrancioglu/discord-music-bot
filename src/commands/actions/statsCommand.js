@@ -48,6 +48,7 @@ module.exports = {
       `Requests: ${totals.playRequests} total · ${totals.playRequestSuccesses} success · ${totals.playRequestFailures} failed · ${totals.playRequestDelegated} playlist/delegated · ${totals.playRequestCancelled} cancelled`,
       `Request success rate: ${percentage(totals.playRequestSuccesses, totals.playRequestSuccesses + totals.playRequestFailures)}`,
       `Cache hits: ${totals.cacheHits}`,
+      `Searches: ${totals.musicSearches || 0} YouTube Music · ${totals.youtubeSearches || 0} regular YouTube`,
       '',
       `Playback: ${totals.tracksStarted} started · ${totals.tracksCompleted} completed · ${totals.tracksSkipped} skipped · ${totals.tracksStopped} stopped · ${totals.playbackErrors} errors`,
       `Completion rate: ${percentage(totals.tracksCompleted, totals.tracksStarted)}`,

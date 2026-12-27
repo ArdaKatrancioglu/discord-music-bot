@@ -92,7 +92,8 @@ test('dry-run writes nothing and supports container playback roots', (t) => {
   migrateLayout({ indexPath, playbackRoot: '/app/data' });
   assert.equal(
     JSON.parse(fs.readFileSync(indexPath, 'utf8')).tracks[0].filePath,
-    '/app/data/music/bpOSxM0rNPM_song.webm'
+    // /app/data/music/… in the Linux container; a Windows checkout resolves it to its own drive.
+    path.join(path.resolve('/app/data'), 'music', 'bpOSxM0rNPM_song.webm')
   );
 });
 

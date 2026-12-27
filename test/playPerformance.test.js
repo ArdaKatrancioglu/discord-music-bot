@@ -102,13 +102,18 @@ override('../src/services/downloadService', () => ({
 override('../src/core/youtubeMusicMetadata', ({ YouTubeMusicResolver }) => ({
   YouTubeMusicResolver: class extends YouTubeMusicResolver {
     constructor(options) {
-      let clients = 0;
+      let lookups = 0;
       super({
         ...options,
         minGapMs: 10,
         async createClient() {
-          if (++clients === 1) throw new Error('offline');
-          return { getInfo: async () => ({ getUpNext: async () => ({ contents: [] }) }) };
+          return {
+            search: async () => ({ songs: { contents: [] } }),
+            getInfo: async () => {
+              if (++lookups === 1) throw new Error('offline');
+              return { getUpNext: async () => ({ contents: [] }) };
+            }
+          };
         }
       });
     }
@@ -191,6 +196,7 @@ test('cache miss: every stage, retry and fallback is attributed to the request',
     'voice_ready',
     'lexical_search',
     'discord_status',
+    'music_search',
     'external_search',
     'metadata',
     'cache_lookup',
@@ -237,7 +243,10 @@ test('cache miss: every stage, retry and fallback is attributed to the request',
     [...elapsed].sort((a, b) => a - b)
   );
   const summary = find(lines, 'SUMMARY')[0];
-  assert.match(summary, /outcome=playing cache_hit=false playback=immediate .*track=aaaaaaaaaaa/);
+  assert.match(
+    summary,
+    /outcome=playing cache_hit=false provider=youtube fallback=no-results external_requests=\d+ playback=immediate .*track=aaaaaaaaaaa/
+  );
   assert.equal(
     number(summary, /total=([\d.]+)ms/) >=
       number(find(lines, 'player_playing')[0], /elapsed=([\d.]+)ms/),
@@ -260,7 +269,7 @@ test('cache hits skip the network stages for both URL and text requests', async 
     }
     const lookup = query.startsWith('http') ? 'cache_lookup' : 'lexical_search';
     assert.match(find(lines, lookup)[0], /status=ok .*cache=hit/);
-    assert.match(find(lines, 'SUMMARY')[0], /cache_hit=true playback=immediate/);
+    assert.match(find(lines, 'SUMMARY')[0], /cache_hit=true external_requests=0 playback=immediate/);
   }
 });
 

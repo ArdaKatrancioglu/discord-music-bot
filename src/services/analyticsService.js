@@ -114,6 +114,19 @@ function recordPlayRequest({ type }) {
   });
 }
 
+// provider is youtube-music or youtube; reason says why YouTube Music was not used.
+function recordSearch({ provider, reason, durationMs, missing }) {
+  record(() => {
+    increment('totals', provider === 'youtube-music' ? 'musicSearches' : 'youtubeSearches');
+    addRecentEvent('search', {
+      provider,
+      ...(reason ? { reason } : {}),
+      ...(missing?.length ? { missing: missing.join(',') } : {}),
+      durationMs: wholeNumber(durationMs)
+    });
+  });
+}
+
 function recordCacheHit({ source }) {
   record(() => {
     increment('totals', 'cacheHits');
@@ -304,6 +317,7 @@ module.exports = {
   recordPlayRequest,
   recordPlayOutcome,
   recordCacheHit,
+  recordSearch,
   recordMetadataAttempt,
   recordMetadataPipeline,
   recordDownloadAttempt,

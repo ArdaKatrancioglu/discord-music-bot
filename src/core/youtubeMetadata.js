@@ -50,19 +50,15 @@ function extractYouTubeVideoId(value) {
   }
 }
 
-function selectMetadataResult(output, excludeVideoIds = new Set()) {
-  const lines = output.trim().split('\n').filter(Boolean);
-  const candidates = lines.map((line) => JSON.parse(line));
-  const selected = candidates.find((candidate) => !excludeVideoIds.has(candidate.id));
-  if (!selected) {
-    throw new Error('YouTube returned no alternative results for this repeated query.');
-  }
-  return selected;
+function readMetadataResult(output) {
+  const [line] = output.trim().split('\n');
+  if (!line) throw new Error('YouTube returned no video.');
+  return JSON.parse(line);
 }
 
 function fetchMetadata(
   input,
-  { excludeVideoIds = new Set(), useCookies, trace = NOOP_TRACE, attempt = 1 } = {}
+  { useCookies, trace = NOOP_TRACE, attempt = 1 } = {}
 ) {
   const details = { process: 'metadata', attempt };
   return new Promise((resolve, reject) => {
@@ -79,6 +75,7 @@ function fetchMetadata(
     }
 
     args.push(input);
+    trace.countRequest();
 
     const proc = observeYtDlp(trace, details, () =>
       spawn(ytDlpPath, args, {
@@ -110,7 +107,7 @@ function fetchMetadata(
       try {
         const json = trace.measure(
           'metadata_parse',
-          () => selectMetadataResult(out, excludeVideoIds),
+          () => readMetadataResult(out),
           null,
           details
         );
@@ -151,7 +148,6 @@ async function callAttemptCallback(callback, attempt) {
 async function fetchMetadataWithFallback(
   input,
   {
-    excludeVideoIds = new Set(),
     onAttempt,
     fetcher = fetchMetadata,
     cookiesAvailable = hasCookiesFile(),
@@ -166,7 +162,6 @@ async function fetchMetadataWithFallback(
     const started = performance.now();
     try {
       const metadata = await fetcher(input, {
-        excludeVideoIds,
         useCookies,
         trace,
         attempt: attempts.length + 1
@@ -208,5 +203,5 @@ module.exports = {
   fetchMetadata,
   fetchMetadataWithFallback,
   hasCookiesFile,
-  selectMetadataResult
+  readMetadataResult
 };

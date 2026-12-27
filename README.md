@@ -17,7 +17,7 @@ It allows users to play, queue, pause, skip, and cache YouTube audio directly in
   - Downloads and stores media in `data/music/`
   - Replays cached songs instantly without re-downloading
   - Filenames automatically include both the **video ID** and **song title**
-  - Searches cached title/artist fields with SQLite FTS5 and RapidFuzz before falling back to YouTube
+  - Searches cached title/artist fields with SQLite FTS5 and RapidFuzz before searching online
   - Also finds cached songs by a quoted line of their lyrics
 
 - **Measured YouTube recovery pipeline**
@@ -240,6 +240,9 @@ docker logs discord-music-bot 2>&1 | grep -E 'PERF.*status=(failed|cancelled)'
 - `status=unavailable` means nothing observable reveals that duration. Metadata runs print only
   their result, so their startup, request and format stages are unavailable; `process_result` is
   the time until that result starts arriving. yt-dlp never reports its own file operations.
+- `music_search` is the YouTube Music search, with the `fallback` reason or the `missing` metadata
+  fields. `SUMMARY` adds `provider`, `fallback` and `external_requests` (API calls and yt-dlp
+  runs before playback); its `total` is the time to first audio.
 - `*_queue_wait` is time spent behind other requests and in the rate-limit gap.
 - `ffmpeg_init` is only the process launch. Decoding up to the first packet is in `player_playing`.
 - Queued tracks log `queue_wait`, and their summary adds `total_without_queue_wait`. The summary
@@ -422,6 +425,26 @@ stays plain text. Embed footers cannot contain links.
 The uploader of a video (`uploader`, `uploaderId`, `uploaderUrl`) is stored separately for new
 downloads and is never treated as the artist. Older records gain it when `yt-dlp` next runs
 for them anyway.
+
+### Search order
+
+Text requests are answered by the local library, then YouTube Music songs, then regular YouTube.
+Links skip the search and always play exactly the linked video.
+
+A YouTube Music song is used only when its title, artist and version fit the request. A remix,
+live, cover or slowed version that YouTube Music does not offer is searched on regular YouTube
+instead of being replaced by the original. Repeating a request plays the same song from the
+library; paste a link to choose another upload.
+The song's metadata comes with the search result, and its audio uses the normal download
+pipeline. If that download fails, regular YouTube is searched once.
+
+When YouTube refuses requests (HTTP 403 or 429), YouTube Music is paused for 15 minutes, doubling
+up to 4 hours. Three other failures in a row pause it for one minute.
+
+```sh
+npm run compare:search                      # offline check of song selection
+npm run compare:search -- --live --limit 12 # compare both providers, slowly; stops when refused
+```
 
 ### Metadata enrichment
 

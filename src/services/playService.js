@@ -20,7 +20,6 @@ const { queueTrackIntoSession } = require('./cacheService');
 const { downloadTrack } = require('./downloadService');
 const { isSpotifyPlaylistUrl, handleSpotifyPlaylist } = require('./spotifyPlaylistService');
 const { indexCachedTrack, searchCachedMusic } = require('./cacheSearchService');
-const { RepeatedQueryTracker } = require('./repeatedQueryService');
 const {
   recordCacheHit,
   recordDownloadAttempt,
@@ -28,11 +27,11 @@ const {
   recordMetadataAttempt,
   recordMetadataPipeline,
   recordPlayOutcome,
-  recordPlayRequest
+  recordPlayRequest,
+  recordSearch
 } = require('./analyticsService');
 const { attachTrace, createTrace } = require('./perfService');
 
-const repeatedQueries = new RepeatedQueryTracker();
 const { getDatabase } = require('../database/store');
 const { MusicMetadataRepository } = require('../database/musicMetadataRepository');
 const { normalizeTrack } = require('../core/trackModel');
@@ -65,9 +64,25 @@ async function handlePlayRequest(client, message, query, { receivedAt } = {}) {
   }
 }
 
+// A YouTube Music song in the shape of yt-dlp's metadata. The song is a video of its own, which
+// the normal download pipeline plays by ID.
+function songMetadata({ duration, ...music }) {
+  return {
+    provider: 'youtube-music',
+    id: `${music.artist} - ${music.title}`,
+    title: music.musicId,
+    realTitle: music.title,
+    url: `https://www.youtube.com/watch?v=${music.musicId}`,
+    duration,
+    thumbnail: music.artworkUrl,
+    music
+  };
+}
+
 async function processPlayRequest(client, message, query, trace) {
   const requestStartedAt = performance.now();
-  const queryIsUrl = /^(https?:\/\/|www\.)/i.test(query);
+  // Links are often pasted without https://.
+  const queryIsUrl = /^(https?:\/\/|www\.|((music|m)\.)?youtube\.com\/|youtu\.be\/)/i.test(query);
   const endValidation = trace.start('request_validation', { type: queryIsUrl ? 'url' : 'search' });
   let playOutcomeRecorded = false;
   const finishPlayRequest = ({ outcome, source, reason }) => {
@@ -152,10 +167,6 @@ async function processPlayRequest(client, message, query, trace) {
   session.autoplayClient = client;
   session.autoplayMessage = message;
 
-  const repeatState = queryIsUrl
-    ? { shouldTryYouTubeAlternative: false, excludedVideoIds: new Set() }
-    : repeatedQueries.begin(message.author.id, query);
-
   async function useCachedTrack(cached, { meta = null, matchSource = 'exact' } = {}) {
     trace.setCacheHit(true);
     trace.setTrack(cached);
@@ -195,7 +206,6 @@ async function processPlayRequest(client, message, query, trace) {
     recordCacheHit({ source: matchSource });
     finishPlayRequest({ outcome: 'success', source: 'cache' });
     await finishStatus(result.startedImmediately, track);
-    if (!queryIsUrl) repeatedQueries.markServed(message.author.id, query, track);
     return matchSource;
   }
 
@@ -232,7 +242,7 @@ async function processPlayRequest(client, message, query, trace) {
   }
 
   // Retrieve and rerank local title/artist matches before searching YouTube.
-  if (!queryIsUrl && !repeatState.shouldTryYouTubeAlternative) {
+  if (!queryIsUrl) {
     try {
       const cacheSearch = await trace.measure(
         'lexical_search',
@@ -252,210 +262,249 @@ async function processPlayRequest(client, message, query, trace) {
       console.warn('[Lexical Search] Falling back to YouTube:', error.message);
     }
   } else {
-    trace.skip('lexical_search', queryIsUrl ? 'url-request' : 'repeated-query');
+    trace.skip('lexical_search', 'url-request');
   }
 
   trace.setCacheHit(false);
   statusMessage = await trace.measure('discord_status', () => message.reply('Finding the track…'));
 
-  const t0 = performance.now();
-  const input = queryIsUrl
-    ? query
-    : `${repeatState.shouldTryYouTubeAlternative ? 'ytsearch10' : 'ytsearch1'}:${query}`;
-
-  // yt-dlp searches and extracts metadata in one process, so the two cannot be timed separately.
-  if (queryIsUrl) trace.skip('external_search', 'url-request');
-  else trace.event('external_search', { included_in: 'metadata' });
-  const endMetadata = trace.start('metadata', { includes_search: !queryIsUrl });
-  let metadataAttempts = 0;
-
-  let meta;
-  let metadataResult;
-  try {
-    metadataResult = await fetchMetadataWithFallback(input, {
-      excludeVideoIds: repeatState.excludedVideoIds,
-      trace,
-      onAttempt: (attempt) => {
-        recordMetadataAttempt({
-          useCookies: attempt.useCookies,
-          success: attempt.success,
-          durationMs: attempt.durationMs,
-          classification: attempt.classification
-        });
-        trace.record('metadata_attempt', attempt.durationMs, {
-          status: attempt.success ? 'ok' : 'failed',
-          attempt: ++metadataAttempts,
-          with_cookies: attempt.useCookies,
-          error: attempt.classification
-        });
-      }
-    });
-    meta = metadataResult.metadata;
-    endMetadata({ attempts: metadataAttempts });
-    recordMetadataPipeline({
-      success: true,
-      durationMs: performance.now() - t0,
-      usedCookieFallback: metadataResult.usedCookieFallback
-    });
-  } catch (e) {
-    endMetadata({
-      status: 'failed',
-      attempts: metadataAttempts,
-      error: classifyMetadataError(e)
-    });
-    recordMetadataPipeline({
-      success: false,
-      durationMs: performance.now() - t0,
-      usedCookieFallback: Boolean(e.usedCookieFallback),
-      classification: classifyMetadataError(e)
-    });
-    finishPlayRequest({ outcome: 'failure', reason: 'metadata-failed' });
-    console.error('[Metadata Error]', e);
-    return respond('Couldn’t find this track. Try another title or link.');
-  }
-
-  const id = meta.title;
-  const title = meta.id;
-  const url = meta.url;
-  const titleSan = sanitizeTitle(title);
-  const filenameTemplate = `${id}_${titleSan}.%(ext)s`;
-
-  trace.setTrack({ id, titleSan });
-  const cached = trace.measure(
-    'cache_lookup',
-    () => getTrackFromCache({ id, titleSan }),
-    (found) => ({ cache: found ? 'hit' : 'miss' }),
-    { lookup: 'after-metadata' }
-  );
-  if (cached) {
-    await useCachedTrack(cached, { meta });
-    return;
-  }
-
-  await respond('Preparing the track…');
-  const dlStart = performance.now();
-  const generationAtStart = session.downloadGeneration || 0;
-  const endAudioReady = trace.start('audio_ready');
-  let downloadAttempts = 0;
-
-  try {
-    const result = await downloadTrack({
-      id,
-      titleSan,
-      url,
-      filenameTemplate,
-      trace,
-      onRetry: async ({ failedAttempt }) => {
-        console.warn('[Download Retry]', failedAttempt);
-        await respond('Taking a little longer. Trying again…');
-      },
-      onAttempt: (attempt) => {
-        recordDownloadAttempt({
-          useCookies: attempt.useCookies,
-          strategyKey: attempt.strategyKey,
-          strategyName: attempt.strategy,
-          success: attempt.success,
-          durationMs: attempt.durationMs,
-          bytes: attempt.bytes,
-          classification: attempt.classification
-        });
-        trace.record('download_attempt', attempt.durationMs, {
-          status: attempt.success ? 'ok' : 'failed',
-          attempt: ++downloadAttempts,
-          strategy: attempt.strategyKey,
-          with_cookies: attempt.useCookies,
-          bytes: attempt.bytes,
-          error: attempt.classification
-        });
-      }
-    });
-    endAudioReady({ attempts: downloadAttempts });
-
-    recordDownloadPipeline({
-      success: true,
-      durationMs: performance.now() - dlStart,
-      attemptCount: result.attemptHistory.length,
-      usedCookieFallback: result.attemptHistory.some((attempt) => attempt.useCookies)
-    });
-
-    if ((session.downloadGeneration || 0) !== generationAtStart) {
-      finishPlayRequest({ outcome: 'cancelled', reason: 'session-stopped-during-download' });
-      await statusMessage?.delete?.().catch(() => {});
-      return;
-    }
-
-    let libraryTrack = normalizeTrack({
-      id,
-      title,
-      videoTitle: meta.realTitle || title,
-      titleSan,
-      filePath: result.filePath,
-      url,
-      duration: meta.duration || null,
-      displayTitle: meta.realTitle || title,
-      thumbnail: meta.thumbnail || null,
-      ...uploaderFields(meta)
-    });
-    libraryTrack = applyMusicMetadata(
-      libraryTrack,
-      await musicResolver.resolve(libraryTrack, { trace })
-    );
-    trace.measure('library_persist', () => addTrackToCache(libraryTrack));
+  // Regular YouTube, for links and for songs YouTube Music does not offer. yt-dlp searches and
+  // extracts metadata in one process, so the two cannot be timed separately.
+  async function fetchFromYouTube(fallbackReason) {
+    const t0 = performance.now();
+    const link = /^https?:\/\//i.test(query) ? query : `https://${query}`;
+    const input = queryIsUrl ? link : `ytsearch1:${query}`;
+    if (queryIsUrl) trace.skip('external_search', 'url-request');
+    else trace.event('external_search', { included_in: 'metadata', fallback: fallbackReason });
+    const endMetadata = trace.start('metadata', { includes_search: !queryIsUrl });
+    let metadataAttempts = 0;
     try {
-      await trace.measure('index_sync', () => indexCachedTrack(libraryTrack), null, {
-        phase: 'new-track'
+      const result = await fetchMetadataWithFallback(input, {
+        trace,
+        onAttempt: (attempt) => {
+          recordMetadataAttempt({
+            useCookies: attempt.useCookies,
+            success: attempt.success,
+            durationMs: attempt.durationMs,
+            classification: attempt.classification
+          });
+          trace.record('metadata_attempt', attempt.durationMs, {
+            status: attempt.success ? 'ok' : 'failed',
+            attempt: ++metadataAttempts,
+            with_cookies: attempt.useCookies,
+            error: attempt.classification
+          });
+        }
       });
-    } catch (error) {
-      console.warn(
-        '[Lexical Search] New track will be retried by index synchronization:',
-        error.message
-      );
+      endMetadata({ attempts: metadataAttempts });
+      const durationMs = performance.now() - t0;
+      recordMetadataPipeline({
+        success: true,
+        durationMs,
+        usedCookieFallback: result.usedCookieFallback
+      });
+      if (!queryIsUrl) {
+        trace.setSearch({ provider: 'youtube', fallback: fallbackReason });
+        recordSearch({ provider: 'youtube', reason: fallbackReason, durationMs });
+      }
+      return result.metadata;
+    } catch (e) {
+      endMetadata({
+        status: 'failed',
+        attempts: metadataAttempts,
+        error: classifyMetadataError(e)
+      });
+      recordMetadataPipeline({
+        success: false,
+        durationMs: performance.now() - t0,
+        usedCookieFallback: Boolean(e.usedCookieFallback),
+        classification: classifyMetadataError(e)
+      });
+      finishPlayRequest({ outcome: 'failure', reason: 'metadata-failed' });
+      console.error('[Metadata Error]', e);
+      await respond('Couldn’t find this track. Try another title or link.');
+      return null;
+    }
+  }
+
+  async function findOnYouTubeMusic() {
+    const startedAt = performance.now();
+    const { track, reason, missing } = await musicResolver.search(query, { trace });
+    if (!track) return { reason };
+    trace.setSearch({ provider: 'youtube-music' });
+    trace.skip('metadata', 'music-search');
+    recordSearch({
+      provider: 'youtube-music',
+      durationMs: performance.now() - startedAt,
+      missing
+    });
+    return { meta: songMetadata(track) };
+  }
+
+  const found = queryIsUrl ? {} : await findOnYouTubeMusic();
+  const meta = found.meta || (await fetchFromYouTube(found.reason));
+  if (!meta) return;
+  const failure = await playFound(meta);
+  if (!failure) return;
+  // The song exists on YouTube Music but cannot be downloaded, for example in this region.
+  if (meta.provider === 'youtube-music' && !failure.stopped) {
+    const upload = await fetchFromYouTube('audio-unavailable');
+    if (!upload || !(await playFound(upload))) return;
+  }
+  finishPlayRequest({ outcome: 'failure', reason: 'download-failed' });
+  await respond('Couldn’t play this track. Try another link.');
+
+  // Queues the found video. Returns the error when its audio could not be prepared.
+  async function playFound(meta) {
+    const id = meta.title;
+    const title = meta.id;
+    const url = meta.url;
+    const titleSan = sanitizeTitle(title);
+    const filenameTemplate = `${id}_${titleSan}.%(ext)s`;
+
+    trace.setTrack({ id, titleSan });
+    const cached = trace.measure(
+      'cache_lookup',
+      () => getTrackFromCache({ id, titleSan }),
+      (found) => ({ cache: found ? 'hit' : 'miss' }),
+      { lookup: 'after-metadata' }
+    );
+    if (cached) {
+      await useCachedTrack(cached, { meta });
+      return null;
     }
 
-    const track = {
-      ...libraryTrack,
-      source: 'download',
-      artist: libraryTrack.artist,
-      uploader: meta.uploader || null,
-      album: libraryTrack.album,
-      requester
-    };
+    await respond('Preparing the track…');
+    const dlStart = performance.now();
+    const generationAtStart = session.downloadGeneration || 0;
+    const endAudioReady = trace.start('audio_ready');
+    let downloadAttempts = 0;
+    // A search result is already complete. Otherwise look it up while the audio downloads.
+    if (meta.music) trace.skip('music_enrichment', 'music-search');
+    // Nothing awaits it until then, so a failure must be handled here; the track plays without it.
+    const musicMetadata =
+      meta.music ||
+      musicResolver.resolve({ id, duration: meta.duration || null }, { trace }).catch((error) => {
+        console.warn('[YouTube Music] Lookup failed:', error?.message);
+        return null;
+      });
 
-    if ((session.downloadGeneration || 0) !== generationAtStart) {
-      finishPlayRequest({ outcome: 'cancelled', reason: 'session-stopped-during-metadata' });
-      await statusMessage?.delete?.().catch(() => {});
-      return;
+    try {
+      const result = await downloadTrack({
+        id,
+        titleSan,
+        url,
+        filenameTemplate,
+        trace,
+        onRetry: async ({ failedAttempt }) => {
+          console.warn('[Download Retry]', failedAttempt);
+          await respond('Taking a little longer. Trying again…');
+        },
+        onAttempt: (attempt) => {
+          trace.countRequest();
+          recordDownloadAttempt({
+            useCookies: attempt.useCookies,
+            strategyKey: attempt.strategyKey,
+            strategyName: attempt.strategy,
+            success: attempt.success,
+            durationMs: attempt.durationMs,
+            bytes: attempt.bytes,
+            classification: attempt.classification
+          });
+          trace.record('download_attempt', attempt.durationMs, {
+            status: attempt.success ? 'ok' : 'failed',
+            attempt: ++downloadAttempts,
+            strategy: attempt.strategyKey,
+            with_cookies: attempt.useCookies,
+            bytes: attempt.bytes,
+            error: attempt.classification
+          });
+        }
+      });
+      endAudioReady({ attempts: downloadAttempts });
+
+      recordDownloadPipeline({
+        success: true,
+        durationMs: performance.now() - dlStart,
+        attemptCount: result.attemptHistory.length,
+        usedCookieFallback: result.attemptHistory.some((attempt) => attempt.useCookies)
+      });
+
+      if ((session.downloadGeneration || 0) !== generationAtStart) {
+        finishPlayRequest({ outcome: 'cancelled', reason: 'session-stopped-during-download' });
+        await statusMessage?.delete?.().catch(() => {});
+        return null;
+      }
+
+      let libraryTrack = normalizeTrack({
+        id,
+        title,
+        videoTitle: meta.realTitle || title,
+        titleSan,
+        filePath: result.filePath,
+        url,
+        duration: meta.duration || null,
+        displayTitle: meta.realTitle || title,
+        thumbnail: meta.thumbnail || null,
+        ...uploaderFields(meta)
+      });
+      libraryTrack = applyMusicMetadata(libraryTrack, await musicMetadata);
+      trace.measure('library_persist', () => addTrackToCache(libraryTrack));
+      try {
+        await trace.measure('index_sync', () => indexCachedTrack(libraryTrack), null, {
+          phase: 'new-track'
+        });
+      } catch (error) {
+        console.warn(
+          '[Lexical Search] New track will be retried by index synchronization:',
+          error.message
+        );
+      }
+
+      const track = {
+        ...libraryTrack,
+        source: 'download',
+        artist: libraryTrack.artist,
+        uploader: meta.uploader || null,
+        album: libraryTrack.album,
+        requester
+      };
+
+      if ((session.downloadGeneration || 0) !== generationAtStart) {
+        finishPlayRequest({ outcome: 'cancelled', reason: 'session-stopped-during-metadata' });
+        await statusMessage?.delete?.().catch(() => {});
+        return null;
+      }
+
+      attachTrace(track, trace);
+      const queueResult = queueTrackIntoSession(session, targetGuildId, track);
+      finishPlayRequest({ outcome: 'success', source: 'download' });
+
+      await finishStatus(queueResult.startedImmediately, track);
+      return null;
+    } catch (e) {
+      // Has no effect when the download succeeded and a later step failed.
+      endAudioReady({
+        status: 'failed',
+        attempts: downloadAttempts,
+        error: e.classification || 'unknown'
+      });
+      recordDownloadPipeline({
+        success: false,
+        durationMs: performance.now() - dlStart,
+        attemptCount: e.attemptHistory?.length || e.attempts?.length || 0,
+        usedCookieFallback: Boolean(e.attemptHistory?.some((attempt) => attempt.useCookies)),
+        classification: e.classification || 'unknown'
+      });
+      console.error(`❌ [Download Error] yt-dlp exited with code ${e.code}`);
+      console.error('----- STDERR -----');
+      console.error((e.stderrData || '').trim());
+      console.error('----- STDOUT -----');
+      console.error((e.stdoutData || '').trim());
+      console.error('------------------');
+
+      return { stopped: (session.downloadGeneration || 0) !== generationAtStart };
     }
-
-    attachTrace(track, trace);
-    const queueResult = queueTrackIntoSession(session, targetGuildId, track);
-    finishPlayRequest({ outcome: 'success', source: 'download' });
-    if (!queryIsUrl) repeatedQueries.markServed(message.author.id, query, track);
-
-    await finishStatus(queueResult.startedImmediately, track);
-  } catch (e) {
-    // Has no effect when the download succeeded and a later step failed.
-    endAudioReady({
-      status: 'failed',
-      attempts: downloadAttempts,
-      error: e.classification || 'unknown'
-    });
-    recordDownloadPipeline({
-      success: false,
-      durationMs: performance.now() - dlStart,
-      attemptCount: e.attemptHistory?.length || e.attempts?.length || 0,
-      usedCookieFallback: Boolean(e.attemptHistory?.some((attempt) => attempt.useCookies)),
-      classification: e.classification || 'unknown'
-    });
-    finishPlayRequest({ outcome: 'failure', reason: 'download-failed' });
-    console.error(`❌ [Download Error] yt-dlp exited with code ${e.code}`);
-    console.error('----- STDERR -----');
-    console.error((e.stderrData || '').trim());
-    console.error('----- STDOUT -----');
-    console.error((e.stdoutData || '').trim());
-    console.error('------------------');
-
-    await respond('Couldn’t play this track. Try another link.');
   }
 }
 
