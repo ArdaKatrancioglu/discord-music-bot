@@ -3,6 +3,7 @@ const { resolveGuildIdForBoundAwareCommand } = require('../../services/messageCo
 const { skipSession } = require('../../services/sessionControlService');
 const { findNextAutoplayTrack } = require('../../services/autoplayRuntimeService');
 const { handlePlayRequest } = require('../../services/playService');
+const { notify } = require('../../services/statusMessageService');
 
 module.exports = {
   async execute({ client, message }) {
@@ -20,7 +21,7 @@ module.exports = {
 
     if (!session.currentTrack) {
       if (session.autoplay && session.queue.length === 0 && session.lastAutoplayReferenceTrack) {
-        await message.reply('Finding the next song…');
+        notify(message, 'Finding the next song…');
 
         const next = await findNextAutoplayTrack(session);
 
@@ -36,10 +37,10 @@ module.exports = {
 
     const skipped = skipSession(session);
 
-    await message.reply(`Skipped · ${skipped || 'Track'}`);
+    notify(message, `Skipped · ${skipped || 'Track'}`);
 
     if (session.autoplay && session.queue.length === 0) {
-      await message.reply('Finding the next song…');
+      notify(message, 'Finding the next song…');
 
       const next = await findNextAutoplayTrack(session);
 

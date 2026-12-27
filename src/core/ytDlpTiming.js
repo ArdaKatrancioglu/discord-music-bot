@@ -8,7 +8,7 @@ const PHASES = [
   'process_startup', // spawn until extraction starts
   'remote_prepare', // web pages, player API, tokens and JS challenges
   'format_resolution', // sorting and test downloads (--check-formats)
-  'transfer_wait', // format chosen until the first media bytes
+  'transfer_wait', // format chosen until the first media bytes, including any required wait
   'transfer',
   'post_processing'
 ];
@@ -20,6 +20,12 @@ const REMOTE_STEP =
 const FORMAT_TEST = /^\[info\] Testing format ([\w.-]{1,30})$/;
 const FORMAT_CHOSEN = /^\[info\] .*: Downloading \d+ format\(s\): ([\w.+-]{1,30})/;
 const DOWNLOADER = /^\[debug\] Invoking (\w+) downloader on /;
+// The player client the chosen format came from, taken from the media URL.
+const MEDIA_CLIENT = /[?&]c=(\w{1,30})(?:&|"|$)/;
+// Media of a client that was told to show an ad first is refused until the ad could have ended,
+// so yt-dlp sleeps before it connects.
+const AD = /^\[debug\] \[youtube\] [\w-]{11}: Detected an? (?:(\d+)s )?ad(?: skippable after ([\d.]+)s)? for (\w+)/;
+const REQUIRED_WAIT = /^\[download\] Sleeping ([\d.]+) seconds as required by the site/;
 const PROGRESS = /^\[download\] +[\d.]+(?:%|[KMGT]?i?B) /;
 const TRANSFER_DONE =
   /^\[download\] +100% of +~? *([\d.]+[KMGT]?i?B) in ([\d:]+)(?: at +([\d.]+[KMGT]?i?B)\/s)?/;
@@ -38,6 +44,8 @@ class YtDlpObserver {
     this.reported = new Set();
     this.step = null;
     this.downloader = null;
+    this.client = null;
+    this.requiredWait = null;
     this.lastOutputAt = null;
     this.exitedAt = null;
     this.outputBytes = 0;
@@ -76,8 +84,19 @@ class YtDlpObserver {
     this.step = { stage, startedAt: at, details };
   }
 
+  // Separates yt-dlp's own sleep from the time the network needed.
+  endRequiredWait(at) {
+    if (!this.requiredWait) return {};
+    const { startedAt, milliseconds } = this.requiredWait;
+    this.requiredWait = null;
+    const endedAt = Math.min(startedAt + milliseconds, at);
+    this.record('required_wait', startedAt, endedAt, { reason: 'ad', client: this.client });
+    return { required_wait_ms: endedAt - startedAt, network_ms: at - endedAt };
+  }
+
   endPhase(at, details) {
     this.endStep(at, details?.status);
+    if (this.phase === WAIT) details = { ...details, ...this.endRequiredWait(at) };
     this.record(PHASES[this.phase], this.phaseStartedAt, at, {
       retries: this.retries || null,
       ...details
@@ -110,7 +129,20 @@ class YtDlpObserver {
         this.enter(WAIT, at, { format: match[1] });
       }
     }
-    if ((match = DOWNLOADER.exec(line))) this.downloader = match[1];
+    if ((match = AD.exec(line))) {
+      this.trace.event('ad_detected', {
+        ...this.details,
+        client: match[3],
+        ad_seconds: match[1],
+        skippable_after: match[2]
+      });
+    }
+    if ((match = DOWNLOADER.exec(line))) {
+      this.downloader = match[1];
+      this.client = MEDIA_CLIENT.exec(line)?.[1] || null;
+    } else if ((match = REQUIRED_WAIT.exec(line))) {
+      this.requiredWait = { startedAt: at, milliseconds: Number(match[1]) * 1000 };
+    }
     // Format tests print the same download progress, so ignore it until a format is chosen.
     if (this.phase < WAIT) return;
 
@@ -128,13 +160,13 @@ class YtDlpObserver {
       };
       if (this.phase === WAIT) {
         // External downloaders show no progress, so the first byte cannot be observed.
-        this.unavailable('transfer_wait', 'no-progress-output');
+        this.unavailable('transfer_wait', 'no-progress-output', this.endRequiredWait(at));
         this.phase = TRANSFER;
         details.includes_wait = true;
       }
       this.endPhase(at, details);
     } else if (PROGRESS.test(line)) {
-      this.enter(TRANSFER, at, { downloader: this.downloader });
+      this.enter(TRANSFER, at, { downloader: this.downloader, client: this.client });
     } else if ((match = POST_PROCESSOR.exec(line)) && this.phase < POST) {
       this.enter(POST, at);
       this.postProcessor = match[1];

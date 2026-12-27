@@ -53,9 +53,10 @@ class LyricsRepository {
     });
   }
 
-  // Converts fetched lyrics to TTML and stores them. Returns false when there is no text.
+  // Stores fetched lyrics as TTML, which may already be prepared. Returns false without any text.
   save(trackKey, lyrics, track) {
-    const ttml = createTtml(lyrics, track.duration, { language: track.language || track.lang });
+    const ttml =
+      lyrics.ttml ?? createTtml(lyrics, track.duration, { language: track.language || track.lang });
     if (!ttml) return false;
     this.saveDocument(trackKey, ttml, {
       source: typeof lyrics.source === 'string' ? lyrics.source : null,

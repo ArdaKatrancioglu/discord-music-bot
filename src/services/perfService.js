@@ -20,12 +20,16 @@ const NOOP_TRACE = Object.freeze({
   setSearch: noop,
   countRequest: noop,
   setTrack: noop,
+  phase: noop,
   markQueued: noop,
   markDequeued: noop,
   finish: noop,
   abort: noop,
   cancelQueued: noop
 });
+
+// Playback never waits for these stages.
+const BACKGROUND_STAGE = /^(?:discord_status|lyrics)/;
 
 function formatMs(value) {
   return Math.max(0, value).toFixed(1);
@@ -78,13 +82,20 @@ class PlayTrace {
     this.immediate = null;
     this.queueWaitMs = null;
     this.finished = false;
+    this.phases = new Map();
+    this.currentPhase = 'setup';
+    this.phaseStartedAt = this.receivedAt;
   }
 
   log(stage, durationText, details, endedAt = this.now()) {
     const elapsed = formatMs(endedAt - this.receivedAt);
     this.write(
       `[PERF][${this.id}] ${stage.padEnd(25)}${durationText.padStart(12)}  elapsed=${elapsed}ms` +
-        formatDetails({ ...details, track: this.trackId })
+        formatDetails({
+          ...details,
+          background: BACKGROUND_STAGE.test(stage) || null,
+          track: this.trackId
+        })
     );
   }
 
@@ -156,12 +167,24 @@ class PlayTrace {
     this.trackId = track?.id || track?.titleSan || null;
   }
 
+  // What playback is waiting for from now on. Phases follow each other without overlapping, so
+  // unlike stages they add up to the total.
+  phase(name) {
+    const now = this.now();
+    const spent = (this.phases.get(this.currentPhase) || 0) + now - this.phaseStartedAt;
+    this.phases.set(this.currentPhase, spent);
+    this.currentPhase = name;
+    this.phaseStartedAt = now;
+  }
+
   markQueued(immediate) {
+    this.phase(immediate ? 'playback_start' : 'queue_wait');
     this.queuedAt = this.now();
     this.immediate = immediate;
   }
 
   markDequeued() {
+    if (!this.immediate) this.phase('playback_start');
     if (this.immediate) {
       this.skip('queue_wait', 'immediate-playback');
       return;
@@ -175,6 +198,11 @@ class PlayTrace {
     this.finished = true;
     const total = this.now() - this.receivedAt;
     const waited = this.queueWaitMs !== null;
+    this.phase(null);
+    const phases = [...this.phases].map(([name, spent]) => ` ${name}=${formatMs(spent)}ms`);
+    this.write(
+      `[PERF][${this.id}] CRITICAL_PATH${phases.join('')}` + formatDetails({ track: this.trackId })
+    );
     this.write(
       `[PERF][${this.id}] SUMMARY total=${formatMs(total)}ms outcome=${outcome}` +
         ` cache_hit=${this.cacheHit ?? 'unknown'}` +

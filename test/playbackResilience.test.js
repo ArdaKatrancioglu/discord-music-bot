@@ -129,8 +129,9 @@ test('cached tracks with incomplete metadata play and keep refreshing their pane
     session.queue.push({ ...stored, source: 'cache' });
     await playNext(guildId);
     await settleLyrics(t);
-    // Unavailable lyrics hide themselves; this periodic update used to end the process.
-    assert.equal(session.lyricsEnabled, false);
+    // Unavailable lyrics are not shown; this periodic update used to end the process.
+    assert.equal(session.lyricsEnabled, true);
+    assert.equal(session.lyricsStatus, 'unavailable');
     session.playerUiSignature = null;
     const before = embeds.length;
     t.mock.timers.tick(3000);
@@ -223,7 +224,6 @@ test('lyrics failures are contained and lyrics work again on the following track
   global.fetch = lyricsResponse([
     { trackName: 'Lyrics restored', artistName: 'Singer', syncedLyrics: '[00:00.50] Hello' }
   ]);
-  session.lyricsEnabled = true;
   session.player.stop();
   await settleLyrics(t);
   assert.equal(session.lyricsStatus, 'synced');
@@ -365,8 +365,8 @@ test('the reported crash no longer terminates a real Node.js process', () => {
       player: { state: { resource } },
       currentTrack: { title: 'No artist', duration: null },
       lyricsEnabled: true, lyricsStatus: 'loading' };
-    // The lyrics worker hides unavailable lyrics once the panel is already refreshing.
-    ui.startPlayerUi(session).then(() => (session.lyricsEnabled = false));
+    // The lyrics worker reports missing lyrics once the panel is already refreshing.
+    ui.startPlayerUi(session).then(() => (session.lyricsStatus = 'unavailable'));
     realSetTimeout(() => {
       ui.stopPlayerUiUpdater(session);
       console.log('alive', edits > 3);

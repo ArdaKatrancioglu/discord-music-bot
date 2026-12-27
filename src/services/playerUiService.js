@@ -138,11 +138,10 @@ function buildLyricsText(session) {
     return truncate(escapeMarkdown(plainText), MAX_PLAIN_LYRICS_LENGTH);
   }
   if (session.lyricsStatus === 'loading') return 'Loading lyrics…';
-  if (session.lyricsStatus === 'failed') return 'Lyrics could not be loaded.';
   const lines = Array.isArray(session.lyricsLines)
     ? session.lyricsLines.filter((line) => Number.isFinite(line?.timestamp))
     : [];
-  if (session.lyricsStatus !== 'synced' || !lines.length) return 'Lyrics unavailable.';
+  if (session.lyricsStatus !== 'synced' || !lines.length) return null;
 
   const position = getLyricsPosition(session);
   const activeIndex = findActiveLineIndex(lines, position);
@@ -245,7 +244,7 @@ function buildPlayerPayload(session, { stopped = false } = {}) {
       .setLabel('Skip')
       .setDisabled(disabled)
   ];
-  if (!disabled && session.lyricsEnabled) {
+  if (!disabled && buildLyricsText(session)) {
     firstRowButtons.push(
       new ButtonBuilder()
         .setCustomId(playerCustomId(session, 'offset-minus'))

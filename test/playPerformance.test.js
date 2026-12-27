@@ -236,7 +236,7 @@ test('cache miss: every stage, retry and fallback is attributed to the request',
 
   assert.ok(number(find(lines, 'metadata')[0], /([\d.]+) ms/) >= 38);
   const elapsed = lines
-    .filter((l) => stageOf(l) !== 'SUMMARY')
+    .filter((l) => !['SUMMARY', 'CRITICAL_PATH'].includes(stageOf(l)))
     .map((l) => number(l, /elapsed=([\d.]+)ms/));
   assert.deepEqual(
     elapsed,
@@ -252,6 +252,26 @@ test('cache miss: every stage, retry and fallback is attributed to the request',
       number(find(lines, 'player_playing')[0], /elapsed=([\d.]+)ms/),
     true
   );
+  // Unlike the stages, the phases of the critical path add up to the total.
+  const path = find(lines, 'CRITICAL_PATH')[0];
+  const phases = [...path.matchAll(/ (\w+)=([\d.]+)ms/g)].map(([, name, ms]) => [name, Number(ms)]);
+  assert.deepEqual(
+    phases.map(([name]) => name),
+    [
+      'setup',
+      'library_search',
+      'music_search',
+      'youtube_search',
+      'audio',
+      'music_metadata',
+      'library_write',
+      'playback_start'
+    ]
+  );
+  const sum = phases.reduce((total, [, ms]) => total + ms, 0);
+  assert.ok(Math.abs(sum - number(summary, /total=([\d.]+)ms/)) < 1);
+  for (const stage of ['discord_status', 'lyrics_prepare', 'lyrics_api', 'lyrics'])
+    assert.match(find(lines, stage)[0], /background=true/);
   assert.doesNotMatch(lines.join('\n'), /https?:|signature|private/);
 });
 
@@ -349,7 +369,11 @@ test('disabled logging prints nothing and leaves playback and replies unchanged'
     await handleMessage(client, message);
     await until(() => sessions.get('g7')?.player.state.status === 'playing');
   });
-  assert.deepEqual(lines, []);
+  // Lyrics of tracks downloaded by the tests above may still be on their way to the library.
+  const own = lines.filter(
+    (line) => !stageOf(line).startsWith('lyrics') || line.includes(videos['silent song'])
+  );
+  assert.deepEqual(own, []);
   assert.deepEqual(message.replies, ['Finding the track…', 'Preparing the track…']);
   assert.equal(sessions.get('g7').currentTrack.id, videos['silent song']);
   assert.equal(sessions.get('g7').player.listenerCount('stateChange'), 0);

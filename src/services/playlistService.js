@@ -3,6 +3,7 @@ const { ytDlpPath } = require('../core/binaries');
 const { getPlaylistTracks } = require('../core/playlist_scraper');
 const { startPlaylistFeeder } = require('../core/playlist_feeder');
 const { ensureSession } = require('../core/sessionManager');
+const { notify } = require('./statusMessageService');
 
 async function detectIfPlaylist(url) {
   return new Promise((resolve, reject) => {
@@ -38,7 +39,7 @@ async function handlePlaylist(client, message, url) {
   const session = ensureSession(guildId, channelId, guild.voiceAdapterCreator);
   session.lastChannel = message.channel;
 
-  await message.reply('Loading playlist…');
+  notify(message, 'Loading playlist…');
 
   let list;
   try {
@@ -48,7 +49,7 @@ async function handlePlaylist(client, message, url) {
     return message.reply('Couldn’t load this playlist. Try another link.');
   }
 
-  await message.reply(`Playlist ready · ${list.length} tracks`);
+  notify(message, `Playlist ready · ${list.length} tracks`);
 
   const pushFn = async (track) => {
     const query = track.url;

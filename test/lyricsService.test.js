@@ -281,7 +281,7 @@ test('lyrics search falls back to a keyword query when metadata search is empty'
   }
 });
 
-test('missing lyrics disables lyrics and responds ephemerally to the requesting interaction', async () => {
+test('missing lyrics keep lyrics enabled and respond ephemerally to the requesting interaction', async () => {
   const originalFetch = global.fetch;
   const notices = [];
   const track = { title: 'Unique Missing Lyrics Track', duration: 123 };
@@ -315,7 +315,8 @@ test('missing lyrics disables lyrics and responds ephemerally to the requesting 
       }
     });
     await session.lyricsTask;
-    assert.equal(session.lyricsEnabled, false);
+    assert.equal(session.lyricsEnabled, true);
+    assert.equal(session.lyricsStatus, 'unavailable');
     assert.equal(notices.length, 1);
     assert.equal(notices[0].content, 'Lyrics unavailable.');
   } finally {

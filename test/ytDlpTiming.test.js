@@ -95,6 +95,30 @@ test('download output is split into observable stages without leaking output con
   assert.doesNotMatch(lines.join('\n'), /SECRET|TOKEN|googlevideo|cookies\.txt|http:\/|https:/);
 });
 
+test('a wait required by an ad is separated from the network', () => {
+  const { lines, find } = replay('download', [
+    ...prelude.slice(0, 4),
+    [1700, 'stderr', '[debug] [youtube] aaaaaaaaaaa: Detected a 15s ad skippable after 5s for tv\n'],
+    ...prelude.slice(4),
+    [3401, 'stderr', `[debug] Invoking http downloader on "${SIGNED}&c=TVHTML5&n=1"\n`],
+    [3410, 'stdout', '[download] Sleeping 5.00 seconds as required by the site...\n'],
+    [8700, 'stdout', '[download] Destination: /m/a.webm\n[download]   0.0% of    3.45MiB at 1\n'],
+    [9000, 'stdout', '[download] 100% of    3.45MiB in 00:00:01 at 1.72MiB/s\n'],
+    [9010, 'exit', 0],
+    [9010, 'close', 0]
+  ]);
+  assert.match(find('ad_detected')[0], /client=tv ad_seconds=15 skippable_after=5/);
+  assert.match(
+    find('required_wait')[0],
+    / 5000\.0 ms {2}elapsed=8410\.0ms .*reason=ad client=TVHTML5/
+  );
+  assert.match(
+    find('transfer_wait')[0],
+    / 5300\.0 ms .*client=TVHTML5 required_wait_ms=5000 network_ms=290/
+  );
+  assert.doesNotMatch(lines.join('\n'), /SECRET|TOKEN|googlevideo/);
+});
+
 test('downloaders without progress mark the first byte unavailable and post-processing is timed', () => {
   const { find } = replay('download', [
     ...prelude,

@@ -31,6 +31,8 @@ const {
   recordSearch
 } = require('./analyticsService');
 const { attachTrace, createTrace } = require('./perfService');
+const { prepareLyrics } = require('./lyricsService');
+const { createStatusMessage } = require('./statusMessageService');
 
 const { getDatabase } = require('../database/store');
 const { MusicMetadataRepository } = require('../database/musicMetadataRepository');
@@ -104,20 +106,15 @@ async function processPlayRequest(client, message, query, trace) {
     id: message.author.id,
     name: message.member?.displayName || message.author.globalName || message.author.username
   };
-  let statusMessage;
-  async function respond(content) {
-    return trace.measure('discord_status', () =>
-      statusMessage?.edit ? statusMessage.edit({ content }) : message.reply(content)
-    );
-  }
-  // The track is already queued here, so a failed status message must not fail the request:
-  // that would search for and queue the same song a second time.
-  async function finishStatus(startedImmediately, track) {
+  const status = createStatusMessage(message, trace);
+  // The track is already queued here, so a failure must not fail the request: that would search
+  // for and queue the same song a second time.
+  function finishStatus(startedImmediately, track) {
     try {
-      if (startedImmediately) await statusMessage?.delete?.();
-      else await respond(`Added to queue · ${formatTrackLinks(track)}`);
+      if (startedImmediately) status.remove();
+      else status.show(`Added to queue · ${formatTrackLinks(track)}`);
     } catch (error) {
-      console.warn('[Play] Could not update status message:', error?.message);
+      console.warn('[Play] Could not describe the queued track:', error?.message);
     }
   }
 
@@ -167,7 +164,7 @@ async function processPlayRequest(client, message, query, trace) {
   session.autoplayClient = client;
   session.autoplayMessage = message;
 
-  async function useCachedTrack(cached, { meta = null, matchSource = 'exact' } = {}) {
+  function useCachedTrack(cached, { meta = null, matchSource = 'exact' } = {}) {
     trace.setCacheHit(true);
     trace.setTrack(cached);
     if (!meta) trace.skip(['external_search', 'metadata'], 'cache-hit');
@@ -205,10 +202,11 @@ async function processPlayRequest(client, message, query, trace) {
     const result = queueTrackIntoSession(session, targetGuildId, track);
     recordCacheHit({ source: matchSource });
     finishPlayRequest({ outcome: 'success', source: 'cache' });
-    await finishStatus(result.startedImmediately, track);
+    finishStatus(result.startedImmediately, track);
     return matchSource;
   }
 
+  trace.phase('library_search');
   // YouTube URLs carry the stable cache key. Avoid yt-dlp entirely on an ID hit.
   const urlVideoId = queryIsUrl ? extractYouTubeVideoId(query) : null;
   if (urlVideoId) {
@@ -220,12 +218,13 @@ async function processPlayRequest(client, message, query, trace) {
     );
     if (cachedById) {
       trace.skip('lexical_search', 'cache-hit');
-      await useCachedTrack(cachedById, { matchSource: 'youtube-id' });
+      useCachedTrack(cachedById, { matchSource: 'youtube-id' });
       return;
     }
   }
 
   if (/youtube\.com|youtu\.be/.test(query)) {
+    trace.phase('playlist_check');
     try {
       const isPlaylist = await trace.measure(
         'playlist_check',
@@ -243,6 +242,7 @@ async function processPlayRequest(client, message, query, trace) {
 
   // Retrieve and rerank local title/artist matches before searching YouTube.
   if (!queryIsUrl) {
+    trace.phase('library_search');
     try {
       const cacheSearch = await trace.measure(
         'lexical_search',
@@ -254,7 +254,7 @@ async function processPlayRequest(client, message, query, trace) {
         })
       );
       if (cacheSearch.track) {
-        await useCachedTrack(cacheSearch.track, { matchSource: cacheSearch.source });
+        useCachedTrack(cacheSearch.track, { matchSource: cacheSearch.source });
         return;
       }
     } catch (error) {
@@ -266,11 +266,12 @@ async function processPlayRequest(client, message, query, trace) {
   }
 
   trace.setCacheHit(false);
-  statusMessage = await trace.measure('discord_status', () => message.reply('Finding the track…'));
+  status.show('Finding the track…');
 
   // Regular YouTube, for links and for songs YouTube Music does not offer. yt-dlp searches and
   // extracts metadata in one process, so the two cannot be timed separately.
   async function fetchFromYouTube(fallbackReason) {
+    trace.phase('youtube_search');
     const t0 = performance.now();
     const link = /^https?:\/\//i.test(query) ? query : `https://${query}`;
     const input = queryIsUrl ? link : `ytsearch1:${query}`;
@@ -322,12 +323,13 @@ async function processPlayRequest(client, message, query, trace) {
       });
       finishPlayRequest({ outcome: 'failure', reason: 'metadata-failed' });
       console.error('[Metadata Error]', e);
-      await respond('Couldn’t find this track. Try another title or link.');
+      status.show('Couldn’t find this track. Try another title or link.');
       return null;
     }
   }
 
   async function findOnYouTubeMusic() {
+    trace.phase('music_search');
     const startedAt = performance.now();
     const { track, reason, missing } = await musicResolver.search(query, { trace });
     if (!track) return { reason };
@@ -352,7 +354,7 @@ async function processPlayRequest(client, message, query, trace) {
     if (!upload || !(await playFound(upload))) return;
   }
   finishPlayRequest({ outcome: 'failure', reason: 'download-failed' });
-  await respond('Couldn’t play this track. Try another link.');
+  status.show('Couldn’t play this track. Try another link.');
 
   // Queues the found video. Returns the error when its audio could not be prepared.
   async function playFound(meta) {
@@ -370,11 +372,12 @@ async function processPlayRequest(client, message, query, trace) {
       { lookup: 'after-metadata' }
     );
     if (cached) {
-      await useCachedTrack(cached, { meta });
+      useCachedTrack(cached, { meta });
       return null;
     }
 
-    await respond('Preparing the track…');
+    status.show('Preparing the track…');
+    trace.phase('audio');
     const dlStart = performance.now();
     const generationAtStart = session.downloadGeneration || 0;
     const endAudioReady = trace.start('audio_ready');
@@ -388,6 +391,26 @@ async function processPlayRequest(client, message, query, trace) {
         console.warn('[YouTube Music] Lookup failed:', error?.message);
         return null;
       });
+    // The library entry, apart from the file. Lyrics are searched for with the same metadata.
+    const videoTrack = {
+      id,
+      title,
+      videoTitle: meta.realTitle || title,
+      titleSan,
+      url,
+      duration: meta.duration || null,
+      displayTitle: meta.realTitle || title,
+      thumbnail: meta.thumbnail || null,
+      ...uploaderFields(meta)
+    };
+    const lyrics =
+      session.lyricsEnabled &&
+      prepareLyrics(
+        Promise.resolve(musicMetadata).then((music) =>
+          applyMusicMetadata(normalizeTrack(videoTrack), music)
+        ),
+        trace
+      );
 
     try {
       const result = await downloadTrack({
@@ -396,9 +419,9 @@ async function processPlayRequest(client, message, query, trace) {
         url,
         filenameTemplate,
         trace,
-        onRetry: async ({ failedAttempt }) => {
+        onRetry: ({ failedAttempt }) => {
           console.warn('[Download Retry]', failedAttempt);
-          await respond('Taking a little longer. Trying again…');
+          status.show('Taking a little longer. Trying again…');
         },
         onAttempt: (attempt) => {
           trace.countRequest();
@@ -432,23 +455,16 @@ async function processPlayRequest(client, message, query, trace) {
 
       if ((session.downloadGeneration || 0) !== generationAtStart) {
         finishPlayRequest({ outcome: 'cancelled', reason: 'session-stopped-during-download' });
-        await statusMessage?.delete?.().catch(() => {});
+        status.remove();
         return null;
       }
 
-      let libraryTrack = normalizeTrack({
-        id,
-        title,
-        videoTitle: meta.realTitle || title,
-        titleSan,
-        filePath: result.filePath,
-        url,
-        duration: meta.duration || null,
-        displayTitle: meta.realTitle || title,
-        thumbnail: meta.thumbnail || null,
-        ...uploaderFields(meta)
-      });
-      libraryTrack = applyMusicMetadata(libraryTrack, await musicMetadata);
+      trace.phase('music_metadata');
+      const libraryTrack = applyMusicMetadata(
+        normalizeTrack({ ...videoTrack, filePath: result.filePath }),
+        await musicMetadata
+      );
+      trace.phase('library_write');
       trace.measure('library_persist', () => addTrackToCache(libraryTrack));
       try {
         await trace.measure('index_sync', () => indexCachedTrack(libraryTrack), null, {
@@ -469,10 +485,11 @@ async function processPlayRequest(client, message, query, trace) {
         album: libraryTrack.album,
         requester
       };
+      if (lyrics) lyrics.keep(track);
 
       if ((session.downloadGeneration || 0) !== generationAtStart) {
         finishPlayRequest({ outcome: 'cancelled', reason: 'session-stopped-during-metadata' });
-        await statusMessage?.delete?.().catch(() => {});
+        status.remove();
         return null;
       }
 
@@ -480,7 +497,7 @@ async function processPlayRequest(client, message, query, trace) {
       const queueResult = queueTrackIntoSession(session, targetGuildId, track);
       finishPlayRequest({ outcome: 'success', source: 'download' });
 
-      await finishStatus(queueResult.startedImmediately, track);
+      finishStatus(queueResult.startedImmediately, track);
       return null;
     } catch (e) {
       // Has no effect when the download succeeded and a later step failed.
@@ -504,6 +521,9 @@ async function processPlayRequest(client, message, query, trace) {
       console.error('------------------');
 
       return { stopped: (session.downloadGeneration || 0) !== generationAtStart };
+    } finally {
+      // Keeps nothing for a track that never reached the library.
+      if (lyrics) lyrics.discard();
     }
   }
 }

@@ -36,7 +36,7 @@ It allows users to play, queue, pause, skip, and cache YouTube audio directly in
   - `!stop` → clear queue and stop player
 
 - **Synchronized lyrics**
-  - `l` toggles LRCLIB lyrics for the current server session
+  - `l` toggles LRCLIB lyrics for the current server session; a song without lyrics just shows none
   - Lyrics start at the current playback position and stay synchronized through pause/resume
 
 - **Voice channel integration**
@@ -123,6 +123,14 @@ metadata and all download modes once both without cookies and with
 is absent; no cookie contents are ever written to the report. Downloads are
 deleted after timing, and never enter the music cache. Use `--no-download` for
 only metadata or `--keep` to retain the test media.
+
+To check whether the account in `cookies.txt` is recognized as signed in and as Premium, and to
+compare its downloads with anonymous ones, run this with one to three video IDs. It prints no
+cookies, tokens or URLs, and works without rebuilding the container:
+
+```bash
+docker compose exec -T discord-bot node - VIDEO_ID < scripts/compare-auth.js
+```
 
 ## Folder Structure
 
@@ -213,6 +221,7 @@ by default. Lines go to stdout:
 
 ```
 [PERF][req-1a2b3c4d] metadata                       421.3 ms  elapsed=440.8ms status=ok includes_search=true attempts=1
+[PERF][req-1a2b3c4d] CRITICAL_PATH setup=9.1ms library_search=12.0ms music_search=310.4ms audio=1190.2ms ...
 [PERF][req-1a2b3c4d] SUMMARY total=1548.0ms outcome=playing cache_hit=false playback=immediate voice_ready=true track=<id>
 ```
 
@@ -225,16 +234,22 @@ docker logs discord-music-bot 2>&1 | grep -E 'PERF.*status=(failed|cancelled)'
 
 - The first number is the stage's own duration; `elapsed` is the time since the command when it
   ended, so a stage started at `elapsed - duration`. Stages nest and overlap: do not add them up.
+- `CRITICAL_PATH` lists what playback was waiting for, one phase after the other. Only these phases
+  add up to `total`, so shortening one of them makes the song start sooner.
+- `background=true` marks stages playback never waits for: Discord status messages and lyrics.
 - `status` is `ok`, `failed`, `cancelled` or `skipped`; lookups also report `cache=hit|miss`.
 - `metadata` includes the YouTube search for text requests because yt-dlp does both in one
-  process. `audio_ready` covers all download attempts. `discord_status` is time spent awaiting
-  Discord status messages.
+  process. `audio_ready` covers all download attempts. `discord_status` is how
+  long Discord took to answer; updates that became outdated meanwhile are not sent.
 - yt-dlp runs are broken down using the output they already print. Each line has
   `process=metadata|download` and `attempt=N`, and appears when that run ends or as it happens:
   - `process_spawn`, `process_first_output`, `process_startup` (launch until extraction starts)
   - `remote_prepare`, split into `remote_request` lines (web page, player API, PO token, JS challenge)
   - `format_resolution`, including one `format_test` per `--check-formats` test download
   - `transfer_wait` (format chosen until first media bytes), `transfer`, `post_processing`
+  - `ad_detected` and `required_wait`: YouTube announced an ad to that player `client`, so yt-dlp
+    sleeps before downloading. `transfer_wait` includes the sleep as `required_wait_ms` and the
+    actual connection time as `network_ms`
   - `process_exit` (last output until exit), `process_cleanup` (exit until pipes closed), `process_total`
   - `filesystem` for the bot's own file checks; `op=stat-output` has the exact file size
 - `status=unavailable` means nothing observable reveals that duration. Metadata runs print only
@@ -250,7 +265,9 @@ docker logs discord-music-bot 2>&1 | grep -E 'PERF.*status=(failed|cancelled)'
 - `Playing` is a server-side proxy for first audio. The player can report it before the voice
   connection is ready; the summary then has `voice_ready=false`, and the later
   `playing_voice_wait` line's `elapsed` shows when audio could actually be sent.
-- Lyrics load alongside playback and may be logged after the summary.
+- Lyrics are searched while the audio downloads: `lyrics_prepare` covers that search, and
+  `lyrics_persist` the write once the track itself is stored. `lyrics` is how long the player
+  waited for them, usually nothing after `prepared=true`. They may be logged after the summary.
 
 ## Legal Notice
 

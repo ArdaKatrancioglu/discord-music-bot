@@ -6,6 +6,7 @@ const {
   clearAutoplayTimer,
   scheduleAutoplayCheck
 } = require('../../services/autoplaySchedulerService');
+const { notify } = require('../../services/statusMessageService');
 const { requestPlayerUpdate } = require('../../services/playerUiService');
 
 module.exports = {
@@ -30,7 +31,7 @@ module.exports = {
         return message.reply('Play a song before starting autoplay.');
       }
 
-      await message.reply('Finding the next song…');
+      notify(message, 'Finding the next song…');
 
       let next;
 

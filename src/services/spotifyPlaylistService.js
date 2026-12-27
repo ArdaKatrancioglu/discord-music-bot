@@ -1,6 +1,7 @@
 // spotifyPlaylistService.js
 
 const { getSpotifyPlaylistSongs } = require('../core/getSpotifyPlaylistSongs');
+const { notify } = require('./statusMessageService');
 
 const spotifyFeeders = new Map();
 
@@ -30,7 +31,7 @@ async function handleSpotifyPlaylist(client, message, url) {
 
   stopSpotifyPlaylistFeeder(guildId);
 
-  await message.reply('Loading playlist…');
+  notify(message, 'Loading playlist…');
 
   let songs;
   try {
@@ -44,7 +45,7 @@ async function handleSpotifyPlaylist(client, message, url) {
     return message.reply('This playlist is empty.');
   }
 
-  await message.reply(`Playlist ready · ${songs.length} tracks`);
+  notify(message, `Playlist ready · ${songs.length} tracks`);
 
   const state = {
     songs,

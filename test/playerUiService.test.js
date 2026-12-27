@@ -382,23 +382,28 @@ test('missing or malformed metadata always renders a valid embed', () => {
           assert.equal(embed.thumbnail, undefined);
           assert.equal(embed.url, undefined);
           assert.match(embed.fields[0].value, /--:--$/);
-          if (lyricsEnabled) assert.match(embed.description, /\S/);
-          else assert.equal(embed.description, undefined);
+          const loading = lyricsEnabled && status === 'loading';
+          assert.equal(embed.description, loading ? 'Loading lyrics…' : undefined);
         }
       }
     }
   }
 });
 
-test('loading, failed and unavailable lyrics have distinct descriptions', () => {
-  const describe = (lyricsStatus) =>
-    buildPlayerPayload(
+test('missing lyrics are not mentioned, while the lyrics button stays active', () => {
+  const render = (lyricsStatus) => {
+    const { embeds, components } = buildPlayerPayload(
       createSession({ currentTrack: { title: 'Song' }, lyricsStatus, lyricsLines: null })
-    ).embeds[0].toJSON().description;
-  assert.equal(describe('loading'), 'Loading lyrics…');
-  assert.equal(describe('failed'), 'Lyrics could not be loaded.');
-  assert.equal(describe('unavailable'), 'Lyrics unavailable.');
-  assert.equal(describe('synced'), 'Lyrics unavailable.');
+    );
+    const buttons = components.flatMap((row) => row.toJSON().components);
+    const lyrics = buttons.find(({ custom_id: id }) => id.endsWith(':lyrics'));
+    const offsets = buttons.filter(({ custom_id: id }) => id.includes(':offset-'));
+    return [embeds[0].toJSON().description, lyrics.style, offsets.length];
+  };
+  const primary = 1;
+  assert.deepEqual(render('loading'), ['Loading lyrics…', primary, 2]);
+  for (const status of ['failed', 'unavailable', 'synced'])
+    assert.deepEqual(render(status), [undefined, primary, 0]);
 });
 
 test('invalid artwork falls back to the next usable image or none', () => {

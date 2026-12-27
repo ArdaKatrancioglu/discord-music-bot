@@ -18,10 +18,17 @@ const {
   scoreCandidate,
   selectBestResult
 } = require('../core/lyricsMatching');
-const { parseLrc } = require('../core/ttml');
+const { createTtml, parseLrc } = require('../core/ttml');
 const { NOOP_TRACE, describeError } = require('./perfService');
 
+// Recent search results by video and identity, so that an answer is not requested twice.
 const lyricsCache = new Map();
+const FOUND_TTL_MS = 60000;
+const MISSING_TTL_MS = 15000;
+// Searches that are still running, shared by everyone who needs the same lyrics.
+const activeSearches = new Map();
+// Lyrics prepared during the download, by the queued track object of that one request.
+const preparedLyrics = new WeakMap();
 // Detailed lyrics diagnostics stay disabled during normal operation.
 const debugLog = () => {};
 let lrclibRequestQueue = Promise.resolve();
@@ -133,24 +140,76 @@ function readPersistentLyrics(track) {
   return { hit: false, libraryTrack };
 }
 
-function writePersistentLyrics(libraryTrack, result) {
-  if (!libraryTrack?.id || !result) return;
-  updateTrackLyrics(libraryTrack.id, { ...result, source: 'lrclib', sourceId: result.id });
+// Writes resolved lyrics to the library track with this ID, unless it already has some.
+function storeLyrics(trackId, { ttml, sourceId }, trace) {
+  if (!trackId || !ttml || readPersistentLyrics({ id: trackId }).hit) return;
+  trace.measure(
+    'lyrics_persist',
+    () => updateTrackLyrics(trackId, { ttml, source: 'lrclib', sourceId }),
+    (stored) => ({ stored })
+  );
 }
 
-async function fetchSyncedLyrics(track, signal, trace = NOOP_TRACE) {
+function rememberResult(key, result) {
+  const now = Date.now();
+  for (const [oldKey, { at }] of lyricsCache) {
+    if (now - at >= FOUND_TTL_MS) lyricsCache.delete(oldKey);
+  }
+  lyricsCache.set(key, { result, at: now });
+}
+
+function untilAborted(promise, signal, onAborted) {
+  if (!signal) return promise;
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      onAborted?.();
+      reject(signal.reason);
+    };
+    if (signal.aborted) {
+      promise.catch(() => {});
+      onAbort();
+      return;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+  });
+}
+
+// Joins a running search for the same key. It is only cancelled once nobody waits for it.
+function shareSearch(key, signal, start) {
+  let search = activeSearches.get(key);
+  if (!search) {
+    const controller = new AbortController();
+    search = { waiting: 0, controller };
+    const forget = () => {
+      if (activeSearches.get(key) === search) activeSearches.delete(key);
+    };
+    search.forget = forget;
+    search.result = start(controller.signal).finally(forget);
+    activeSearches.set(key, search);
+  }
+  search.waiting++;
+  return untilAborted(search.result, signal, () => {
+    if (--search.waiting) return;
+    search.forget();
+    search.controller.abort(signal.reason);
+  });
+}
+
+// Finds a track's lyrics without writing anything to the library, which may not contain the
+// track yet: { lines, ttml, sourceId, key }. lines is null without synchronized lyrics.
+async function resolveLyrics(track, signal, trace = NOOP_TRACE) {
   const endCacheLookup = trace.start('lyrics_cache_lookup');
   const persistent = readPersistentLyrics(track);
   if (persistent.hit) {
     endCacheLookup({ cache: 'hit', source: 'library' });
-    return persistent.lines;
+    return { lines: persistent.lines };
   }
   const { identity, alternatives } = analyzeTrackIdentity(
     persistent.libraryTrack || track,
     getArtistDirectory()
   );
   const key = `${track?.id || ''}|${cacheKey(identity)}`;
-  const attempts = [];
   debugLog('[Lyrics] Track metadata resolved for search:', {
     sourceTrack: trackLabel(track),
     rawTitle: track?.title || null,
@@ -164,13 +223,13 @@ async function fetchSyncedLyrics(track, signal, trace = NOOP_TRACE) {
 
   const cached = lyricsCache.get(key);
   // Missing/corrupt stored lyrics must refetch even after an earlier successful lookup.
-  if (!persistent.libraryTrack && cached && Date.now() - cached.at < 60000) {
+  if (!persistent.libraryTrack && cached && Date.now() - cached.at < FOUND_TTL_MS) {
     endCacheLookup({ cache: 'hit', source: 'memory' });
-    return cached.lines;
+    return cached.result;
   }
-  if (cached && !cached.lines && Date.now() - cached.at < 15000) {
+  if (cached && !cached.result.lines && Date.now() - cached.at < MISSING_TTL_MS) {
     endCacheLookup({ cache: 'hit', source: 'memory-negative' });
-    return null;
+    return cached.result;
   }
   endCacheLookup({ cache: 'miss' });
   // Without a title no search result could be matched to the track.
@@ -180,9 +239,20 @@ async function fetchSyncedLyrics(track, signal, trace = NOOP_TRACE) {
       failure: 'identity-not-parsed',
       searchVersion: LYRICS_SEARCH_VERSION
     });
-    return null;
+    return { lines: null };
   }
+  if (activeSearches.has(key)) trace.event('lyrics_search_shared');
+  return shareSearch(key, signal, async (sharedSignal) => {
+    const source = persistent.libraryTrack || track;
+    const request = { track, source, identity, alternatives, key };
+    const result = await searchLrclib(request, sharedSignal, trace);
+    rememberResult(key, result);
+    return result;
+  });
+}
 
+async function searchLrclib({ track, source, identity, alternatives, key }, signal, trace) {
+  const attempts = [];
   let searchCount = 0;
   const search = async (searchIdentity, label) => {
     const details = { attempt: ++searchCount, search: label };
@@ -331,13 +401,65 @@ async function fetchSyncedLyrics(track, signal, trace = NOOP_TRACE) {
     });
   }
 
-  const result = lines.length ? lines : null;
-  lyricsCache.set(key, { lines: result, at: Date.now() });
-  if (match) {
-    trace.measure('lyrics_persist', () => writePersistentLyrics(persistent.libraryTrack, match));
+  let ttml = null;
+  try {
+    ttml = createTtml(match, source.duration, { language: source.language || source.lang });
+  } catch (error) {
+    console.warn('[Lyrics] Lyrics cannot be stored:', error.message);
   }
-  debugLog(`[Lyrics] Cached search result: ${result ? `${result.length} line(s)` : 'not found'}.`);
-  return result;
+  return { lines: lines.length ? lines : null, ttml, sourceId: match?.id, key };
+}
+
+// Finds the lyrics of a track that is playing, and stores them when it is in the library.
+async function fetchSyncedLyrics(track, signal, trace = NOOP_TRACE) {
+  const result = await resolveLyrics(track, signal, trace);
+  storeLyrics(track?.id, result, trace);
+  return result.lines;
+}
+
+// Starts finding lyrics while the audio is still downloading. `track` may be a promise. Nothing
+// is stored until keep() confirms that the track itself was; discard() drops the lyrics.
+function prepareLyrics(track, trace = NOOP_TRACE) {
+  const controller = new AbortController();
+  const { signal } = controller;
+  const end = trace.start('lyrics_prepare');
+  let failed = false;
+  let kept = false;
+  const resolved = Promise.resolve(track).then((known) => {
+    signal.throwIfAborted();
+    return resolveLyrics(known, signal, trace);
+  });
+  resolved.then(
+    ({ lines }) => end({ synced: Boolean(lines) }),
+    (error) => {
+      failed = true;
+      end(describeError(error));
+    }
+  );
+  return {
+    // Call with the queued track once it is in the library. The write happens later, not here.
+    keep(storedTrack) {
+      kept = true;
+      const lines = resolved.then((result) => {
+        storeLyrics(storedTrack.id, result, trace);
+        return result.lines;
+      });
+      lines.catch(() => {});
+      preparedLyrics.set(storedTrack, { lines, hasFailed: () => failed });
+    },
+    discard() {
+      if (kept) return;
+      controller.abort();
+      resolved.then(({ key }) => lyricsCache.delete(key)).catch(() => {});
+    }
+  };
+}
+
+// What a request prepared for this track, once. A failed search is repeated instead.
+function takePreparedLyrics(track) {
+  const prepared = preparedLyrics.get(track);
+  preparedLyrics.delete(track);
+  return prepared?.hasFailed() ? null : prepared?.lines;
 }
 
 function getPlaybackPosition(session) {
@@ -414,6 +536,10 @@ function stopLyricsWorker(session) {
   session.lyricsWake?.();
   session.lyricsWake = null;
   session.lyricsTask = null;
+  // Every track change passes here, so the next track never inherits these lyrics.
+  session.lyricsPlainText = null;
+  session.lyricsLines = null;
+  session.currentLyricIndex = -1;
   if (hadActiveWorker) {
     debugLog(`[Lyrics] Worker cancelled. New lyrics generation: ${session.lyricsGeneration}.`);
   }
@@ -434,8 +560,15 @@ async function runLyricsWorker(
   let lines;
   const endLyrics = trace.start('lyrics');
   try {
-    lines = await fetchSyncedLyrics(track, signal, trace);
-    endLyrics({ status: signal.aborted ? 'cancelled' : 'ok', synced: Boolean(lines) });
+    const prepared = takePreparedLyrics(track);
+    lines = await (prepared
+      ? untilAborted(prepared, signal)
+      : fetchSyncedLyrics(track, signal, trace));
+    endLyrics({
+      status: signal.aborted ? 'cancelled' : 'ok',
+      synced: Boolean(lines),
+      prepared: Boolean(prepared)
+    });
   } catch (error) {
     endLyrics(signal.aborted ? { status: 'cancelled' } : describeError(error));
     if (signal.aborted) {
@@ -532,8 +665,8 @@ async function runLyricsWorker(
   }
 }
 
+// Only this track goes without lyrics: whether they are enabled is the user's choice.
 function hideLyrics(session, playbackGeneration, status, notice) {
-  session.lyricsEnabled = false;
   session.lyricsStatus = status;
   session.lyricsLines = null;
   session.currentLyricIndex = -1;
@@ -556,9 +689,6 @@ function startLyricsWorker(session, trace) {
   const lyricsGeneration = session.lyricsGeneration;
   const controller = new AbortController();
   session.lyricsStatus = 'loading';
-  session.lyricsPlainText = null;
-  session.lyricsLines = null;
-  session.currentLyricIndex = -1;
   debugLog('[Lyrics] Starting worker.', {
     track: trackLabel(track),
     playbackGeneration,
@@ -630,6 +760,7 @@ module.exports = {
   fetchSyncedLyrics,
   parseLrc,
   parseTrackIdentity,
+  prepareLyrics,
   selectBestResult,
   startLyricsWorker,
   stopLyricsWorker,
