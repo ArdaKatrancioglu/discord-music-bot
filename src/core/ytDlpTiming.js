@@ -25,6 +25,7 @@ const MEDIA_CLIENT = /[?&]c=(\w{1,30})(?:&|"|$)/;
 // Media of a client that was told to show an ad first is refused until the ad could have ended,
 // so yt-dlp sleeps before it connects.
 const AD = /^\[debug\] \[youtube\] [\w-]{11}: Detected an? (?:(\d+)s )?ad(?: skippable after ([\d.]+)s)? for (\w+)/;
+const PREMIUM = /^\[debug\] (?:\[youtube\] )?Detected YouTube Premium subscription/;
 const REQUIRED_WAIT = /^\[download\] Sleeping ([\d.]+) seconds as required by the site/;
 const PROGRESS = /^\[download\] +[\d.]+(?:%|[KMGT]?i?B) /;
 const TRANSFER_DONE =
@@ -129,7 +130,8 @@ class YtDlpObserver {
         this.enter(WAIT, at, { format: match[1] });
       }
     }
-    if ((match = AD.exec(line))) {
+    if (PREMIUM.test(line)) this.trace.event('premium_session', this.details);
+    else if ((match = AD.exec(line))) {
       this.trace.event('ad_detected', {
         ...this.details,
         client: match[3],

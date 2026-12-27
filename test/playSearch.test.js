@@ -12,6 +12,7 @@ const calls = [];
 let music;
 let youtube;
 let brokenDownloads = [];
+let providerLimit = false;
 const { YouTubeMusicResolver } = require('../src/core/youtubeMusicMetadata');
 override('../src/core/youtubeMusicMetadata', {
   YouTubeMusicResolver: class extends YouTubeMusicResolver {
@@ -39,7 +40,8 @@ override('../src/services/downloadService', {
     // Long enough for an unhandled rejection to end the process.
     await new Promise((resolve) => setTimeout(resolve, 5));
     calls.push(`download:${id}`);
-    if (brokenDownloads.includes(id)) throw Object.assign(new Error('gone'), { code: 1 });
+    if (brokenDownloads.includes(id)) 
+      throw Object.assign(new Error('gone'), { code: 1, providerLimit });
     const filePath = path.join(musicDir, `${id}_song.webm`);
     fs.writeFileSync(filePath, 'audio');
     return { filePath, attemptHistory: [] };
@@ -101,6 +103,7 @@ async function play(query, user = query) {
 
 test.beforeEach((t) => {
   brokenDownloads = [];
+  providerLimit = false;
   youtube = null;
   t.mock.method(console, 'error', () => {});
 });
@@ -201,6 +204,17 @@ test('a song that cannot be downloaded falls back once', async () => {
   const failed = await play('gibbon sonata');
   assert.equal(failed.track, undefined);
   assert.equal(failed.replies.filter((text) => /Couldn’t/.test(text)).length, 1);
+});
+
+test('no other upload is searched for while YouTube limits requests', async () => {
+  music = songOf('limitedsong', 'Ocelot Waltz');
+  youtube = video('ocelotvideo', 'Tarkan - Ocelot Waltz');
+  brokenDownloads = ['limitedsong'];
+  providerLimit = true;
+  const { calls: made, track, replies } = await play('ocelot waltz');
+  assert.deepEqual(made, ['music:ocelot waltz', 'download:limitedsong']);
+  assert.equal(track, undefined);
+  assert.match(replies.at(-1), /Couldn’t play/);
 });
 
 test('links bypass search and keep the exact video', async () => {

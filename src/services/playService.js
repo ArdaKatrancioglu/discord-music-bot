@@ -439,6 +439,10 @@ async function processPlayRequest(client, message, query, trace) {
             attempt: ++downloadAttempts,
             strategy: attempt.strategyKey,
             with_cookies: attempt.useCookies,
+            auth: attempt.useCookies ? 'account' : 'anonymous',
+            fallback: attempt.fallbackReason,
+            format: attempt.format,
+            required_wait_ms: attempt.requiredWaitMs,
             bytes: attempt.bytes,
             error: attempt.classification
           });
@@ -450,7 +454,7 @@ async function processPlayRequest(client, message, query, trace) {
         success: true,
         durationMs: performance.now() - dlStart,
         attemptCount: result.attemptHistory.length,
-        usedCookieFallback: result.attemptHistory.some((attempt) => attempt.useCookies)
+        usedCookieFallback: result.attemptHistory.slice(1).some((attempt) => attempt.useCookies)
       });
 
       if ((session.downloadGeneration || 0) !== generationAtStart) {
@@ -510,7 +514,7 @@ async function processPlayRequest(client, message, query, trace) {
         success: false,
         durationMs: performance.now() - dlStart,
         attemptCount: e.attemptHistory?.length || e.attempts?.length || 0,
-        usedCookieFallback: Boolean(e.attemptHistory?.some((attempt) => attempt.useCookies)),
+        usedCookieFallback: Boolean(e.attemptHistory?.slice(1).some((attempt) => attempt.useCookies)),
         classification: e.classification || 'unknown'
       });
       console.error(`❌ [Download Error] yt-dlp exited with code ${e.code}`);
@@ -520,7 +524,9 @@ async function processPlayRequest(client, message, query, trace) {
       console.error((e.stdoutData || '').trim());
       console.error('------------------');
 
-      return { stopped: (session.downloadGeneration || 0) !== generationAtStart };
+      // Searching for another upload would only add requests while YouTube limits them.
+      const stopped = (session.downloadGeneration || 0) !== generationAtStart;
+      return { stopped: stopped || Boolean(e.providerLimit) };
     } finally {
       // Keeps nothing for a track that never reached the library.
       if (lyrics) lyrics.discard();

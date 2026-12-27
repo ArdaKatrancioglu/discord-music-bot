@@ -23,7 +23,8 @@ It allows users to play, queue, pause, skip, and cache YouTube audio directly in
 - **Measured YouTube recovery pipeline**
   - Metadata tries without cookies first, then retries with `cookies.txt`
   - Downloads start with preferred audio-only and progressively try broader modes
-  - Every download mode is tried without cookies before its cookie fallback
+  - Every download mode is tried without cookies before its cookie fallback, or the other way
+    round with `USE_COOKIES=true`
   - Request, cache, metadata, download and real playback analytics persist across restarts
 
 - **Infinite cache playback**
@@ -608,6 +609,14 @@ legacy library, run the layout migration before starting the updated bot.
 Keep the server's existing library data, including its index, media, lyrics and caches. Deploy the updated source code and install the server's `.env` and
 `cookies.txt` beside `docker-compose.yml`. These credentials are excluded from the image.
 If you do not use cookies, create an empty `cookies.txt` before running Compose.
+
+`USE_COOKIES=true` in `.env` downloads with the signed-in account first, which gives a Premium
+account its audio formats and no wait for ads. An anonymous download follows when that fails for a
+recoverable reason, but not when YouTube limits requests or restricts the video. Without a usable
+sign-in the bot warns once and downloads anonymously; replacing `cookies.txt` is picked up by the
+next download. With `false`, the default, the account is only used after an anonymous attempt fails.
+Every download logs a `[Download]` line with `auth`, `premium`, `format`, `required_wait`, `duration`
+and `fallback`. Only downloads follow this setting; metadata lookups stay anonymous first.
 
 Run from that directory on the server:
 

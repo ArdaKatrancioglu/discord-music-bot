@@ -6,6 +6,7 @@ const { ytDlpPath } = require('./binaries');
 const { observeYtDlp } = require('./ytDlpTiming');
 const { NOOP_TRACE } = require('../services/perfService');
 const { isChannelId } = require('./profileLinks');
+const { noteRejection, readSession } = require('./youtubeSession');
 
 function hasCookiesFile() {
   const cookiesPath = path.join(process.cwd(), 'cookies.txt');
@@ -150,7 +151,8 @@ async function fetchMetadataWithFallback(
   {
     onAttempt,
     fetcher = fetchMetadata,
-    cookiesAvailable = hasCookiesFile(),
+    session = readSession(),
+    cookiesAvailable = session.usable,
     trace = NOOP_TRACE
   } = {}
 ) {
@@ -180,6 +182,7 @@ async function fetchMetadataWithFallback(
       };
     } catch (error) {
       lastError = error;
+      if (useCookies) noteRejection(session, error.stderrData || '');
       const attempt = {
         useCookies,
         success: false,

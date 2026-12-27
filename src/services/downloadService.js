@@ -6,6 +6,7 @@ const { resolveBinary, ffmpegPath, ytDlpPath } = require('../core/binaries');
 const { musicDir } = require('../core/musicIndex');
 const { MEDIA_FILE_PATTERN } = require('../core/libraryPaths');
 const { observeYtDlp } = require('../core/ytDlpTiming');
+const { noteRejection, readSession, reportSession } = require('../core/youtubeSession');
 const { NOOP_TRACE } = require('./perfService');
 
 const AUDIO_ONLY_FORMAT = 'bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio';
@@ -44,11 +45,6 @@ const DOWNLOAD_STRATEGY_ORDER = [
   'alternateLowBandwidth',
   'ytDlpDefault'
 ];
-
-function hasCookiesFile() {
-  const cookiesPath = path.join(process.cwd(), 'cookies.txt');
-  return fs.existsSync(cookiesPath) && fs.statSync(cookiesPath).size > 0;
-}
 
 function buildExtractorArg() {
   // Local runs reach the published Docker port through loopback. Docker Compose
@@ -257,6 +253,15 @@ function findDownloadedFile({ id, titleSan }) {
   );
 }
 
+// Signed media URLs and tokens can belong to the account, so they must not reach the log.
+function redact(output) {
+  return String(output || '')
+    .replace(/(https?:\/\/[^/\s"'?]+)[^\s"']*/g, (url, host) =>
+      /^https:\/\/(?:www|music)\.youtube\.com\/watch\?v=[\w-]{11}$/.test(url) ? url : `${host}/…`
+    )
+    .replace(/((?:PO Token|Data Sync ID|Visitor Data|Visitor ID)[^:\n]*: ).*/gi, '$1…');
+}
+
 function summarizeAttempt(strategy, error, extra = {}) {
   const stderrLines = String(error.stderrData || '')
     .split(/\r?\n/)
@@ -275,14 +280,18 @@ function summarizeAttempt(strategy, error, extra = {}) {
     strategy: strategy.name,
     classification: classifyDownloadError(error),
     code: error.code,
-    message: finalLine || `yt-dlp exited with code ${error.code}`,
+    message: redact(finalLine) || `yt-dlp exited with code ${error.code}`,
     details: diagnoseDownloadError(error),
     ...extra
   };
 }
 
-function buildDownloadAttemptPlan({ cookiesAvailable = hasCookiesFile() } = {}) {
-  const cookieModes = cookiesAvailable ? [false, true] : [false];
+// USE_COOKIES=true tries the account before the anonymous download of each strategy.
+function buildDownloadAttemptPlan({
+  cookiesAvailable = readSession().usable,
+  accountFirst = process.env.USE_COOKIES === 'true'
+} = {}) {
+  const cookieModes = cookiesAvailable ? [accountFirst, !accountFirst] : [false];
   return DOWNLOAD_STRATEGY_ORDER.flatMap((strategyKey) =>
     cookieModes.map((useCookies) => ({
       strategyKey,
@@ -290,6 +299,22 @@ function buildDownloadAttemptPlan({ cookiesAvailable = hasCookiesFile() } = {}) 
       useCookies
     }))
   );
+}
+
+// What yt-dlp chose and how long it had to wait for an ad. Contains no URLs.
+function describeDownload({ stdoutData, stderrData }) {
+  const output = `${stdoutData}\n${stderrData}`;
+  const wait = output.match(/Sleeping ([\d.]+) seconds as required by the site/);
+  return {
+    format: output.match(/Downloading \d+ format\(s\): ([\w.+-]+)/)?.[1] || null,
+    requiredWaitMs: wait ? Number(wait[1]) * 1000 : 0,
+    premium: /Detected YouTube Premium subscription/.test(output)
+  };
+}
+
+// YouTube limits this server or takes it for a bot, whichever video is requested.
+function isProviderLimit(error, classification) {
+  return classification === 'rate-limited' || /not a bot/i.test(error?.stderrData || '');
 }
 
 async function callAttemptCallback(callback, payload) {
@@ -312,17 +337,25 @@ async function downloadTrack({
 }) {
   const attempts = [];
   const attemptHistory = [];
-  const plan = buildDownloadAttemptPlan();
+  const accountFirst = process.env.USE_COOKIES === 'true';
+  const session = readSession();
+  if (accountFirst) reportSession(session);
+  const plan = buildDownloadAttemptPlan({ cookiesAvailable: session.usable, accountFirst });
+  let sessionRejected = false;
+  let providerLimit = false;
+  let fallbackReason = accountFirst && !session.usable ? `cookies-${session.reason}` : null;
   let lastError = null;
   let successfulAttempt = null;
 
   for (let index = 0; index < plan.length; index++) {
     const { strategyKey, strategy, useCookies } = plan[index];
+    if (useCookies && sessionRejected) continue;
+    const auth = useCookies ? 'account' : 'anonymous';
     const started = performance.now();
     const details = { process: 'download', attempt: index + 1 };
 
     try {
-      await runYtDlpDownload({
+      const output = await runYtDlpDownload({
         trace,
         attempt: index + 1,
         url,
@@ -354,15 +387,31 @@ async function downloadTrack({
         (size) => ({ bytes: size }),
         { op: 'stat-output', ...details }
       );
+      // YouTube can refuse the account and still serve the video, which is then anonymous.
+      const refused = useCookies && noteRejection(session, output.stderrData);
+      if (refused) {
+        fallbackReason = 'cookies-rejected';
+        if (accountFirst) reportSession({ usable: false, reason: 'rejected' });
+      }
       successfulAttempt = {
         strategyKey,
         strategy: strategy.name,
-        useCookies,
+        useCookies: useCookies && !refused,
         success: true,
         durationMs: performance.now() - started,
-        bytes
+        bytes,
+        fallbackReason,
+        ...describeDownload(output)
       };
       attemptHistory.push(successfulAttempt);
+      console.log(
+        `[Download] auth=${successfulAttempt.useCookies ? 'account' : 'anonymous'}` +
+          ` premium=${successfulAttempt.premium}` +
+          ` format=${successfulAttempt.format || 'unknown'}` +
+          ` required_wait=${(successfulAttempt.requiredWaitMs / 1000).toFixed(1)}s` +
+          ` duration=${(successfulAttempt.durationMs / 1000).toFixed(1)}s` +
+          ` fallback=${fallbackReason || 'none'} track=${id}`
+      );
       await callAttemptCallback(onAttempt, successfulAttempt);
       lastError = null;
       break;
@@ -372,27 +421,43 @@ async function downloadTrack({
         strategyKey,
         useCookies,
         success: false,
-        durationMs: performance.now() - started
+        durationMs: performance.now() - started,
+        fallbackReason
       });
+      if (useCookies && noteRejection(session, error.stderrData || '')) {
+        sessionRejected = true;
+        attempt.classification = 'cookies-rejected';
+        if (accountFirst) reportSession({ usable: false, reason: 'rejected' });
+      }
+      fallbackReason = attempt.classification;
       attempts.push(attempt);
       attemptHistory.push(attempt);
       await callAttemptCallback(onAttempt, attempt);
       console.warn(
-        `[Download Recovery] ${attempt.strategy} (${useCookies ? 'with cookies' : 'without cookies'}) failed (${attempt.classification}, code ${attempt.code}): ${attempt.message}`
+        `[Download Recovery] ${attempt.strategy} (${auth}) failed (${attempt.classification}, code ${attempt.code}): ${attempt.message}`
       );
       if (attempt.details.length) {
         console.warn('[Download Recovery] Diagnosis:\n- ' + attempt.details.join('\n- '));
       }
       if (error.stderrData?.trim()) {
-        console.warn('[Download Recovery] yt-dlp stderr:\n' + error.stderrData.trim());
+        console.warn('[Download Recovery] yt-dlp stderr:\n' + redact(error.stderrData).trim());
       }
       if (error.stdoutData?.trim()) {
-        console.warn('[Download Recovery] yt-dlp stdout:\n' + error.stdoutData.trim());
+        console.warn('[Download Recovery] yt-dlp stdout:\n' + redact(error.stdoutData).trim());
       }
 
       if (attempt.classification === 'storage') break;
+      if (accountFirst && !(useCookies && sessionRejected)) {
+        providerLimit = isProviderLimit(error, attempt.classification);
+        // Another client or account state must not be used to get around a restriction. An
+        // anonymous refusal still leaves the account's own access to the video.
+        const accountCanHelp = !useCookies && session.usable && !sessionRejected;
+        if (providerLimit || (attempt.classification === 'restricted' && !accountCanHelp)) break;
+      }
 
-      const nextAttempt = plan[index + 1];
+      const nextAttempt = plan
+        .slice(index + 1)
+        .find((next) => !(next.useCookies && sessionRejected));
       if (nextAttempt && onRetry) {
         try {
           await onRetry({
@@ -426,7 +491,8 @@ async function downloadTrack({
       code: lastError?.code ?? 0,
       classification: lastError ? classifyDownloadError(lastError) : 'missing-output',
       stderrData: diagnostic || 'Downloaded file not found after yt-dlp reported success.',
-      stdoutData: lastError?.stdoutData || '',
+      stdoutData: redact(lastError?.stdoutData),
+      providerLimit,
       attempts,
       attemptHistory
     };
