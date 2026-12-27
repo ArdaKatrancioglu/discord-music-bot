@@ -311,8 +311,17 @@ docker compose exec discord-bot npm run embeddings:status
 docker compose exec discord-bot npm run embeddings:similar -- 'song title or video ID'
 ```
 
-The bot can play music meanwhile. Ctrl+C stops after the current song; run the command again to
-continue. Songs without a readable audio file are reported and tried again by the next run. Only new
+To use all six cores for a large library, analyze six songs at once with one thread each. Several
+workers with one thread are faster than one worker with several:
+
+```sh
+docker compose exec -e EMBEDDING_WORKERS=6 -e EMBEDDING_THREADS=1 discord-bot npm run embeddings:analyze
+```
+
+The bot can play music meanwhile. Ctrl+C stops after the current songs, and a second one at once; run
+the command again to continue. Without a terminal (`exec -T`, or after a lost SSH connection) Ctrl+C
+only ends the Docker client and the analysis continues in the container; stop it there with
+`docker compose exec discord-bot pkill -TERM -f scripts/embeddings.js`. Songs without a readable audio file are reported and tried again by the next run. Only new
 songs, changed files and other model versions are analyzed; `--force` repeats all of them, and
 `--track VIDEO_ID` or `--limit N` select some. Songs downloaded later are analyzed automatically.
 
@@ -326,7 +335,12 @@ songs, changed files and other model versions are analyzed; `--force` repeats al
 - If nothing suitable remains, or the last song has not been analyzed, autoplay searches on YouTube
   as before. Once the library is analyzed, autoplay therefore mostly replays the library.
 - The bot analyzes in a separate low-priority process, which starts five seconds after a download
-  and ends after five idle minutes.
+  and ends after five idle minutes. It always handles one song at a time.
+- Each worker is a process with its own copy of the model and its own CPUs, taken from those the
+  container may use. If there are not enough, fewer workers or threads are used. Workers only
+  calculate; one process writes all results and updates the graph after every 25 songs.
+- Only one analysis runs at a time. New downloads wait for a bulk analysis or a benchmark to end, and
+  the other way around, so no song is analyzed twice (`data/cache/analysis.lock`).
 
 | Variable in `.env`              | Default | Meaning                                                    |
 | :------------------------------ | :------ | :--------------------------------------------------------- |
@@ -336,11 +350,27 @@ songs, changed files and other model versions are analyzed; `--force` repeats al
 | `AUTOPLAY_MIN_SIMILARITY`       | `0.5`   | Less similar songs are never chosen                        |
 | `AUTOPLAY_TEMPERATURE`          | `0.05`  | Higher is more random, lower prefers the closest songs     |
 | `AUTOPLAY_DUPLICATE_SIMILARITY` | `0.985` | From here on, two files count as the same recording        |
-| `EMBEDDING_THREADS`             | `2`     | CPU cores used for the analysis                            |
+| `EMBEDDING_WORKERS`             | `1`     | Songs that `embeddings:analyze` handles at once            |
+| `EMBEDDING_THREADS`             | `2`     | CPU cores used by each worker                              |
+| `EMBEDDING_AFFINITY`            | `true`  | `false` lets workers run on any CPU                        |
 | `EMBEDDING_TIMEOUT_SECONDS`     | `900`   | Gives up on a single file after this time                  |
 
 Recreate the container with `docker compose up -d` after changing them. `embeddings:status` prints how
 similar neighbors are in this library, which helps to choose the two similarity limits.
+
+### Benchmark the analysis
+
+```sh
+# EMBEDDING_WORKERS and EMBEDDING_THREADS as configured, with 24 songs
+docker compose exec discord-bot npm run embeddings:benchmark
+# Compare combinations; `all` stands for 1x2,1x6,2x3,3x2,4x1,5x1,6x1
+docker compose exec discord-bot npm run embeddings:benchmark -- --configs all --tracks 24
+```
+
+It analyzes different songs from the whole library with the same worker pool and stores nothing.
+Loading the models, the analysis and the graph are timed separately. More `--tracks` are more
+precise and take longer. Peak memory adds up the highest value of every worker, so it is an upper
+limit; FFmpeg is not included. Values marked as estimates are extrapolated from the sample.
 
 To go back to an older version of the bot, restore the backup: it refuses a newer database.
 

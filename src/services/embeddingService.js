@@ -13,15 +13,18 @@ const WORKER = path.join(__dirname, '..', 'workers', 'embeddingWorker.js');
 const START_DELAY_MS = 5000;
 // Unloads the model, which takes several hundred megabytes, when nothing was added for a while.
 const IDLE_EXIT_MS = 5 * 60 * 1000;
+// Between two songs, so that a waiting bulk analysis gets its turn (see AnalysisLock).
+const PAUSE_MS = 300;
 
 class EmbeddingQueue {
   constructor({
     config = readSimilarityConfig(),
     spawnWorker = () => fork(WORKER, [], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'] }),
     startDelayMs = START_DELAY_MS,
-    idleExitMs = IDLE_EXIT_MS
+    idleExitMs = IDLE_EXIT_MS,
+    pauseMs = PAUSE_MS
   } = {}) {
-    Object.assign(this, { config, spawnWorker, startDelayMs, idleExitMs });
+    Object.assign(this, { config, spawnWorker, startDelayMs, idleExitMs, pauseMs });
     this.pending = [];
     // Every track is tried once per run of the bot, so a broken file is not analyzed forever.
     this.seen = new Set();
@@ -98,8 +101,7 @@ class EmbeddingQueue {
     if (!task) return;
     this.current = null;
     this.report(task, result);
-    // Not from inside the event handler that brought the result.
-    this.wait(0, () => this.next());
+    this.wait(this.pauseMs, () => this.next());
   }
 
   report({ key, trackId }, { status, error, details = {}, graph = {} }) {

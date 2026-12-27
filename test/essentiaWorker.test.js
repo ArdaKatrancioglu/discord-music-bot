@@ -24,7 +24,7 @@ class TensorflowPredictEffnetDiscogs:
         return np.array(rows, dtype=np.float32)
 `;
 
-const python = ['python3', 'python'].find(
+const python = ['/opt/essentia/bin/python', 'python3', 'python'].find(
   (name) => spawnSync(name, ['-c', 'import numpy']).status === 0
 );
 const hasFfmpeg = spawnSync('ffmpeg', ['-version']).status === 0;
@@ -58,9 +58,7 @@ test('the worker decodes audio, splits long files and reports bad ones', { skip 
   t.after(async () => {
     if (originalPath === undefined) delete process.env.PYTHONPATH;
     else process.env.PYTHONPATH = originalPath;
-    const child = engine.running?.child;
-    engine.close();
-    if (child) await new Promise((done) => child.once('close', done));
+    await engine.close();
     fs.rmSync(directory, { recursive: true, force: true, maxRetries: 5 });
   });
 

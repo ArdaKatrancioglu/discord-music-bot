@@ -22,12 +22,15 @@ function readFileState(file) {
 
 // Analyzes library tracks and keeps the similarity graph current. Runs outside the bot's process,
 // in its background worker and in the command-line tool. Audio files are only ever read.
+// `engine` is an EssentiaEngine or an EmbeddingPool. Whatever analyzes in parallel, only this
+// process writes to the database, and no transaction is open while it waits for the engine.
 class TrackAnalyzer {
   constructor({ db, config, engine }) {
     this.config = config;
     this.engine = engine;
     this.tracks = new TrackRepository(db);
     this.embeddings = new EmbeddingRepository(db, config.model);
+    this.active = new Map();
   }
 
   // Whether a track needs an embedding: { status: 'current' | 'pending' | 'missing-file' |
@@ -51,7 +54,16 @@ class TrackAnalyzer {
   }
 
   // Stores the embedding of one track if it needs one. Does not update the graph.
-  async analyze(key, options) {
+  // A second request for a track that is being analyzed shares the result.
+  analyze(key, options) {
+    if (!this.active.has(key)) {
+      const analysis = this.analyzeTrack(key, options).finally(() => this.active.delete(key));
+      this.active.set(key, analysis);
+    }
+    return this.active.get(key);
+  }
+
+  async analyzeTrack(key, options) {
     const found = await this.inspect(key, options);
     if (found.status !== 'pending') return { status: found.status };
     const { track, file } = found;

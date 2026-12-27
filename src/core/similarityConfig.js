@@ -20,7 +20,9 @@ function readSimilarityConfig(env = process.env) {
     python: env.EMBEDDING_PYTHON || '/opt/essentia/bin/python',
     modelPath: env.EMBEDDING_MODEL_PATH || '/opt/models/discogs-effnet-bs64-1.pb',
     workerScript: path.join(__dirname, '..', 'workers', 'essentia_worker.py'),
+    workers: number('EMBEDDING_WORKERS', 1, 1, 64, true),
     threads: number('EMBEDDING_THREADS', 2, 1, 64, true),
+    affinity: env.EMBEDDING_AFFINITY !== 'false',
     trackTimeoutMs: number('EMBEDDING_TIMEOUT_SECONDS', 900, 10, 86400) * 1000
   };
 }

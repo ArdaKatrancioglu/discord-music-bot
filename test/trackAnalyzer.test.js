@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { EventEmitter } = require('node:events');
 const { analyzeLibrary, parseArguments } = require('../scripts/embeddings');
-const { EssentiaEngine } = require('../src/core/essentiaEngine');
+const { EmbeddingPool } = require('../src/core/embeddingPool');
 const { readSimilarityConfig } = require('../src/core/similarityConfig');
 const { openDatabase } = require('../src/database/database');
 const { MIGRATIONS } = require('../src/database/schema');
@@ -17,16 +17,26 @@ const FAKE_WORKER = `
 const fs = require('fs');
 const say = (message) => process.stdout.write(JSON.stringify(message) + '\\n');
 fs.appendFileSync(__dirname + '/starts', 'x');
+const cpus = process.argv[process.argv.indexOf('--cpus') + 1];
+const log = (event) => fs.appendFileSync(__dirname + '/log', [event, cpus, process.pid].join(' ') + '\\n');
+if (fs.existsSync(__dirname + '/broken-' + cpus)) process.exit(1);
+log('start');
 say({ ready: true, embedding_model_load_ms: 5 });
 require('readline').createInterface({ input: process.stdin }).on('line', (line) => {
   const { path } = JSON.parse(line);
   const content = fs.readFileSync(path, 'utf8');
   if (content === 'crash') process.exit(3);
+  if (content === 'audio-killed' && !fs.existsSync(__dirname + '/killed')) {
+    fs.writeFileSync(__dirname + '/killed', '');
+    process.exit(9);
+  }
+  log(require('path').basename(path));
   if (content === 'hang') return;
   if (!content.startsWith('audio')) return say({ ok: false, audio: true, error: 'cannot decode' });
   const vector = Float32Array.from({ length: 1280 }, (_, i) =>
     1 + Math.sin((i + 1) * (content.charCodeAt(5) + content.length)));
-  say({ ok: true, embedding_total_ms: 1, embedding: Buffer.from(vector.buffer).toString('base64') });
+  const embedding = Buffer.from(vector.buffer).toString('base64');
+  setTimeout(() => say({ ok: true, embedding_total_ms: 1, embedding }), content.includes('slow') ? 600 : 5);
 }).on('close', () => process.exit(0));
 `;
 
@@ -43,7 +53,10 @@ function setup(t, names, overrides) {
     ...overrides
   };
   const db = openDatabase(file('bot.sqlite'));
-  const engine = new EssentiaEngine(config);
+  const engine = new EmbeddingPool(config, {
+    available: { cpus: [0, 1, 4, 5, 8, 9], capacity: 6 },
+    warn: () => {}
+  });
   const analyzer = new TrackAnalyzer({ db, config, engine });
   const keys = {};
   for (const name of names) {
@@ -56,9 +69,7 @@ function setup(t, names, overrides) {
     });
   }
   t.after(async () => {
-    const child = engine.running?.child;
-    engine.close();
-    if (child && child.exitCode === null) await new Promise((done) => child.once('close', done));
+    await engine.close();
     db.close();
     fs.rmSync(directory, { recursive: true, force: true, maxRetries: 5 });
   });
@@ -69,7 +80,14 @@ function setup(t, names, overrides) {
     engine,
     file,
     keys,
-    starts: () => fs.statSync(file('starts')).size
+    starts: () => fs.statSync(file('starts')).size,
+    // [event, cpus, pid] of all workers; the event is 'start' or the name of an analyzed file.
+    log: () =>
+      fs
+        .readFileSync(file('log'), 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => line.split(' '))
   };
 }
 const quiet = (t) => {
@@ -130,7 +148,7 @@ test('missing, corrupt and crashing files do not stop the analysis', async (t) =
   fs.writeFileSync(file('crash'), 'crash');
   const result = await analyzeLibrary(analyzer);
   assert.deepEqual([result.analyzed, result.failed, result.missing], [2, 2, 1]);
-  assert.equal(starts(), 2, 'restarted after the crash');
+  assert.equal(starts(), 3, 'restarted for a second attempt and for the next track');
   assert.equal((await analyzeLibrary(analyzer, { dryRun: true })).pending, 2);
 });
 
@@ -150,8 +168,8 @@ test('an unusable engine ends the run, and a stuck one is stopped', async (t) =>
   await analyzer.analyze(keys.a);
   await assert.rejects(analyzer.analyze(keys.b), /in time/);
   assert.equal((await analyzer.analyze(keys.c)).status, 'analyzed', 'a new process continues');
-  engine.close();
-  engine.config = { ...engine.config, python: file('nothing') };
+  await engine.unload();
+  engine.engines[0].config = { ...engine.engines[0].config, python: file('nothing') };
   for (const name of ['e', 'f'])
     analyzer.tracks.save({ id: name, title: name, titleSan: name, filePath: file('a') });
   await assert.rejects(analyzeLibrary(analyzer, { force: true }), /not installed/);
@@ -159,14 +177,14 @@ test('an unusable engine ends the run, and a stuck one is stopped', async (t) =>
 
 test('an interrupted analysis keeps its results and continues', async (t) => {
   quiet(t);
-  const { analyzer, db, keys } = setup(t, ['a', 'b', 'c', 'd', 'e']);
-  const signal = {
-    checks: 0,
-    // Ctrl+C after two tracks: five checks while looking for work, one before each track.
-    get stopped() {
-      return ++this.checks > 7;
-    }
-  };
+  const { analyzer, db, engine, keys } = setup(t, ['a', 'b', 'c', 'd', 'e']);
+  const signal = { stopped: false };
+  const embed = engine.embed.bind(engine);
+  let started = 0;
+  t.mock.method(engine, 'embed', (audio) => {
+    if (++started === 2) signal.stopped = true;
+    return embed(audio);
+  });
   const first = await analyzeLibrary(analyzer, {}, signal);
   assert.equal(first.interrupted, true);
   assert.equal(first.analyzed, 2);
@@ -175,6 +193,124 @@ test('an interrupted analysis keeps its results and continues', async (t) => {
   const second = await analyzeLibrary(analyzer);
   assert.deepEqual([second.analyzed, second.current], [2, 3]);
   assert.equal(edgeCount(db), 15);
+});
+
+const NAMES = Array.from({ length: 24 }, (_, i) => `t${String(i).padStart(2, '0')}`);
+
+test('a pool analyzes every track once, on separate CPUs, with one model per worker', async (t) => {
+  quiet(t);
+  const { analyzer, db, log } = setup(t, NAMES, { workers: 3, threads: 2 });
+  const result = await analyzeLibrary(analyzer);
+  assert.deepEqual([result.analyzed, result.failed], [24, 0]);
+  const events = log();
+  const starts = events.filter(([event]) => event === 'start');
+  assert.deepEqual(starts.map(([, cpus]) => cpus).sort(), ['0,1', '4,5', '8,9']);
+  assert.deepEqual(
+    events
+      .map(([event]) => event)
+      .filter((event) => event !== 'start')
+      .sort(),
+    NAMES
+  );
+  assert.equal(new Set(events.map(([, , pid]) => pid)).size, 3);
+  // The same graph as one worker makes, whatever the order of completion.
+  const parallel = analyzer.embeddings.edges();
+  assert.equal(edgeCount(db), 72);
+  db.exec('DELETE FROM track_neighbors');
+  analyzer.syncGraph();
+  assert.deepEqual(analyzer.embeddings.edges(), parallel);
+});
+
+test('free workers take the next track while another one is busy', async (t) => {
+  quiet(t);
+  const { analyzer, file, log } = setup(t, NAMES, { workers: 2, threads: 1 });
+  fs.writeFileSync(file('t00'), 'audio-slow');
+  await analyzeLibrary(analyzer);
+  const slowWorker = log().find(([event]) => event === 't00')[2];
+  const byWorker = Map.groupBy(
+    log().filter(([event]) => event !== 'start'),
+    ([, , pid]) => pid
+  );
+  assert.ok(byWorker.get(slowWorker).length < 6, 'the other one did most of the work');
+});
+
+test('a killed worker is replaced and its track is repeated', async (t) => {
+  quiet(t);
+  const { analyzer, file, log } = setup(t, NAMES, { workers: 2, threads: 3 });
+  fs.writeFileSync(file('t05'), 'audio-killed');
+  const result = await analyzeLibrary(analyzer);
+  assert.deepEqual([result.analyzed, result.failed], [24, 0]);
+  const starts = log().filter(([event]) => event === 'start');
+  assert.equal(starts.length, 3);
+  assert.equal(new Set(starts.map(([, cpus]) => cpus)).size, 2, 'the new one has the same CPUs');
+});
+
+test('workers that cannot start are given up, and without any the run ends', async (t) => {
+  quiet(t);
+  const { analyzer, engine, file } = setup(t, NAMES, { workers: 2, threads: 3 });
+  fs.writeFileSync(file('broken-4,5,8'), '');
+  fs.writeFileSync(file('broken-0,1,4'), '');
+  fs.writeFileSync(file('broken-5,8,9'), '');
+  await assert.rejects(analyzeLibrary(analyzer), /does not start/);
+  assert.equal(analyzer.embeddings.count(), 0);
+  fs.rmSync(file('broken-0,1,4'));
+  const result = await analyzeLibrary(analyzer);
+  assert.deepEqual([result.analyzed, result.failed], [24, 0]);
+  assert.equal(engine.unusable.size, 1);
+});
+
+test('simultaneous requests for a track share one analysis', async (t) => {
+  quiet(t);
+  const { analyzer, keys, log } = setup(t, ['a', 'b'], { workers: 2, threads: 1 });
+  const results = await Promise.all([1, 2, 3].map(() => analyzer.analyze(keys.a)));
+  assert.deepEqual(
+    results.map((result) => result.status),
+    ['analyzed', 'analyzed', 'analyzed']
+  );
+  assert.equal(log().filter(([event]) => event === 'a').length, 1);
+});
+
+test('cancelling ends running work at once, keeps results and leaves a complete graph', async (t) => {
+  quiet(t);
+  const { analyzer, config, db, engine, file, log } = setup(t, NAMES, { workers: 3, threads: 2 });
+  for (const name of NAMES.slice(9)) fs.writeFileSync(file(name), `audio-slow${name}`);
+  const signal = { stopped: false };
+  const save = analyzer.embeddings.save.bind(analyzer.embeddings);
+  let saved = 0;
+  t.mock.method(analyzer.embeddings, 'save', (...values) => {
+    save(...values);
+    if (++saved !== 9) return;
+    setTimeout(() => {
+      signal.stopped = true;
+      engine.close();
+    }, 100);
+  });
+  const result = await analyzeLibrary(analyzer, {}, signal);
+  assert.deepEqual([result.interrupted, result.analyzed, result.failed], [true, 9, 0]);
+  assert.equal(edgeCount(db), 27);
+  await engine.close();
+  for (const [, , pid] of log()) assert.throws(() => process.kill(Number(pid), 0), /ESRCH/);
+  await assert.rejects(engine.embed(file('t00')), /cancelled/);
+
+  const next = new EmbeddingPool(config, { available: { cpus: null, capacity: 6 } });
+  const resumed = new TrackAnalyzer({ db, config, engine: next });
+  const second = await analyzeLibrary(resumed);
+  await next.close();
+  assert.deepEqual([second.current, second.analyzed], [9, 15]);
+  assert.equal(edgeCount(db), 72);
+});
+
+test('no transaction is open while audio is analyzed', async (t) => {
+  quiet(t);
+  const { analyzer, db, engine } = setup(t, NAMES.slice(0, 8), { workers: 4, threads: 1 });
+  const embed = engine.embed.bind(engine);
+  t.mock.method(engine, 'embed', async (audio) => {
+    assert.equal(db.isTransaction, false);
+    const result = await embed(audio);
+    assert.equal(db.isTransaction, false);
+    return result;
+  });
+  assert.equal((await analyzeLibrary(analyzer)).analyzed, 8);
 });
 
 test('deleting a track removes its embedding and edges, and the graph recovers', async (t) => {
@@ -249,6 +385,7 @@ test('the background queue is sequential and survives a crashing worker', async 
     config,
     startDelayMs: 5,
     idleExitMs: 20,
+    pauseMs: 1,
     spawnWorker() {
       const worker = Object.assign(new EventEmitter(), {
         connected: true,

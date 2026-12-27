@@ -2,7 +2,8 @@
 
 Reads one JSON request per line from stdin: {"path": "/music/a.webm"}
 Writes one JSON response per line to stdout, after a first line that reports the loaded model.
-Everything else goes to stderr. It ends when stdin closes.
+Everything else goes to stderr. It ends, even while it is working, when stdin closes or the process
+that started it dies.
 
 Preprocessing is the one documented for the model (https://essentia.upf.edu/models.html):
 16 kHz mono audio; TensorflowPredictEffnetDiscogs makes the mel spectrogram itself, and output
@@ -13,10 +14,12 @@ import argparse
 import base64
 import json
 import os
+import queue
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 SAMPLE_RATE = 16000
@@ -37,7 +40,7 @@ class AudioError(Exception):
     """The file cannot be analyzed; the next one may be fine."""
 
 
-def limit_resources(threads):
+def limit_resources(threads, cpus):
     """Must run before TensorFlow is loaded; FFmpeg inherits these limits."""
     for name in ("TF_NUM_INTRAOP_THREADS", "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
         os.environ[name] = str(threads)
@@ -46,8 +49,28 @@ def limit_resources(threads):
     os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
     if hasattr(os, "nice"):
         os.nice(15)
-    if hasattr(os, "sched_setaffinity"):
-        os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[-threads:])
+    # Chosen by the parent, which knows the other workers.
+    if cpus and hasattr(os, "sched_setaffinity"):
+        try:
+            os.sched_setaffinity(0, cpus)
+        except OSError as error:
+            print(f"Could not use CPUs {cpus}: {error}", file=sys.stderr)
+
+
+def allowed_cpus():
+    return sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None
+
+
+def end_with_parent(parent_pid):
+    """Linux ends this process even in the middle of an inference, when Python code cannot run."""
+    if not sys.platform.startswith("linux") or not parent_pid:
+        return
+    import ctypes
+
+    pr_set_pdeathsig = 1
+    ctypes.CDLL(None).prctl(pr_set_pdeathsig, signal.SIGKILL)
+    if os.getppid() != parent_pid:  # It died before the line above.
+        os._exit(1)
 
 
 def elapsed_ms(started):
@@ -73,6 +96,7 @@ class Embedder:
         essentia.log.warningActive = False
         self.np = numpy
         self.ffmpeg = ffmpeg
+        self.decoder = None
         self.predict = TensorflowPredictEffnetDiscogs(
             graphFilename=model_path, output=MODEL_OUTPUT
         )
@@ -94,6 +118,7 @@ class Embedder:
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors,
                 start_new_session=True,
             )
+            self.decoder = decoder
             try:
                 while True:
                     part_started = time.perf_counter()
@@ -165,11 +190,25 @@ def self_test(embedder):
     print("Self-test passed.", file=sys.stderr)
 
 
+def read_requests(requests, embedder):
+    """Runs in a thread to notice at any time that stdin closed."""
+    # readline() returns each request at once; iterating over stdin could buffer.
+    for line in iter(sys.stdin.buffer.readline, b""):
+        requests.put(json.loads(line))
+    decoder = embedder.decoder
+    if decoder and decoder.poll() is None:
+        decoder.kill()
+        decoder.wait()
+    os._exit(0)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True)
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--threads", type=int, default=2)
+    parser.add_argument("--cpus", type=lambda text: [int(cpu) for cpu in text.split(",")])
+    parser.add_argument("--parent-pid", type=int)
     parser.add_argument("--self-test", action="store_true")
     options = parser.parse_args()
 
@@ -183,16 +222,20 @@ def main():
 
     # Ctrl+C reaches the whole process group; the parent decides when this process ends.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
-    limit_resources(options.threads)
-    embedder = Embedder(options.model, options.ffmpeg)
+    end_with_parent(options.parent_pid)
+    limit_resources(options.threads, options.cpus)
     if options.self_test:
-        self_test(embedder)
+        self_test(Embedder(options.model, options.ffmpeg))
         return
-    respond({"ready": True, "embedding_model_load_ms": embedder.load_ms})
 
-    # readline() returns each request at once; iterating over stdin could buffer.
-    for line in iter(sys.stdin.buffer.readline, b""):
-        request = json.loads(line)
+    embedder = Embedder(options.model, options.ffmpeg)
+    requests = queue.Queue()
+    # Not before the model is loaded: on Windows, loading libraries blocks while stdin is read.
+    threading.Thread(target=read_requests, args=(requests, embedder), daemon=True).start()
+    respond({"ready": True, "embedding_model_load_ms": embedder.load_ms, "cpus": allowed_cpus()})
+
+    while True:
+        request = requests.get()
         try:
             vector, details = embedder.embed(request["path"])
             respond({"ok": True, **details,

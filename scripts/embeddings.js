@@ -1,19 +1,23 @@
 // Analyzes the music library and inspects the similarity graph. Safe to run beside the bot.
 const os = require('os');
 const { ffmpegPath } = require('../src/core/binaries');
-const { EssentiaEngine, engineProblem } = require('../src/core/essentiaEngine');
+const { AnalysisLock } = require('../src/core/analysisLock');
+const { EmbeddingPool } = require('../src/core/embeddingPool');
+const { engineProblem } = require('../src/core/essentiaEngine');
 const { resolveIndexPath } = require('../src/core/libraryPaths');
 const { readSimilarityConfig } = require('../src/core/similarityConfig');
 const { openLibraryDatabase } = require('../src/database/store');
 const { TrackAnalyzer } = require('../src/services/trackAnalyzer');
+const { watchStopSignals } = require('./lib/stopSignals');
 
 const USAGE = `Usage:
   npm run embeddings:analyze -- [--dry-run] [--force] [--track VIDEO_ID] [--limit N]
   npm run embeddings:status
-  npm run embeddings:similar -- VIDEO_ID_OR_TITLE [--limit N]`;
+  npm run embeddings:similar -- VIDEO_ID_OR_TITLE [--limit N]
+EMBEDDING_WORKERS and EMBEDDING_THREADS set how many tracks are analyzed at once, and with how
+many threads each.`;
 // The bot can already use the tracks analyzed so far.
 const GRAPH_INTERVAL = 25;
-const MAX_ENGINE_FAILURES = 3;
 
 function parseArguments(argv) {
   const options = { command: argv[0], text: [], limit: null };
@@ -42,7 +46,8 @@ function formatDuration(ms) {
 }
 
 // Returns { analyzed, failed, current, missing, interrupted }. `signal.stopped` ends the run after
-// the current track; everything finished until then is kept.
+// the tracks being analyzed; everything finished until then is kept. The engine works on several
+// tracks at once, but their results are stored one after the other, here.
 async function analyzeLibrary(analyzer, { dryRun, force, track, limit } = {}, signal = {}) {
   const entries = analyzer.tracks.entries().filter((entry) => !track || entry.track.id === track);
   if (track && !entries.length) throw new Error(`Track not found: ${track}`);
@@ -68,29 +73,33 @@ async function analyzeLibrary(analyzer, { dryRun, force, track, limit } = {}, si
     return { ...result, pending: pending.length };
   }
 
+  const workers = Math.max(1, Math.min(analyzer.engine.size || 1, pending.length));
   const startedAt = performance.now();
-  let engineFailures = 0;
-  for (const [index, { key, track: item }] of pending.entries()) {
-    if (signal.stopped) break;
+  let next = 0;
+  let done = 0;
+  let graphMs = 0;
+  let fatalError = null;
+  const syncGraph = () => {
+    const graph = analyzer.syncGraph();
+    graphMs += graph.graph_update_ms;
+    return graph;
+  };
+
+  async function analyzeNext({ key, track: item }) {
     let outcome;
     try {
       const { status, details } = await analyzer.analyze(key, { force });
-      engineFailures = 0;
       if (status === 'analyzed') result.analyzed++;
       outcome =
         status === 'analyzed' ? `${(details.embedding_total_ms / 1000).toFixed(1)}s` : status;
     } catch (error) {
-      if (signal.stopped) break;
+      // Neither says anything about the track; the next run repeats it.
+      if (error.fatal) fatalError = error;
+      if (error.fatal || signal.stopped) return;
       result.failed++;
       outcome = `FAILED: ${error.message}`;
-      if (error.code === 'ENGINE' && ++engineFailures >= MAX_ENGINE_FAILURES) {
-        analyzer.syncGraph();
-        throw new Error(`The embedding engine keeps failing, giving up. ${error.message}`, {
-          cause: error
-        });
-      }
     }
-    const done = index + 1;
+    done++;
     const elapsed = performance.now() - startedAt;
     const remaining = (elapsed / done) * (pending.length - done);
     console.log(
@@ -98,14 +107,25 @@ async function analyzeLibrary(analyzer, { dryRun, force, track, limit } = {}, si
         ` failed ${result.failed} · elapsed ${formatDuration(elapsed)},` +
         ` about ${formatDuration(remaining)} left`
     );
-    if (done % GRAPH_INTERVAL === 0) analyzer.syncGraph();
+    if (done % GRAPH_INTERVAL === 0) syncGraph();
   }
+  async function work() {
+    while (next < pending.length && !fatalError && !signal.stopped)
+      await analyzeNext(pending[next++]);
+  }
+  await Promise.all(Array.from({ length: workers }, work));
+
+  const graph = syncGraph();
+  if (fatalError)
+    throw new Error(`The embedding engine does not start, giving up. ${fatalError.message}`, {
+      cause: fatalError
+    });
   result.interrupted = Boolean(signal.stopped);
-  const graph = analyzer.syncGraph();
   console.log(
     `[Embeddings] ${result.interrupted ? 'Interrupted; run it again to continue' : 'Done'}:` +
-      ` ${result.analyzed} analyzed, ${result.failed} failed, ${result.missing} without audio file.` +
-      ` Graph: ${graph.tracks} track(s) in ${graph.graph_update_ms.toFixed(0)} ms.`
+      ` ${result.analyzed} analyzed, ${result.failed} failed, ${result.missing} without audio file,` +
+      ` in ${formatDuration(performance.now() - startedAt)}.` +
+      ` Graph: ${graph.tracks} track(s), updates took ${graphMs.toFixed(0)} ms.`
   );
   return result;
 }
@@ -184,29 +204,43 @@ async function main(argv) {
   const db = openLibraryDatabase(resolveIndexPath(), { readOnly: !writes });
   // The bot can be writing at the same time.
   db.exec('PRAGMA busy_timeout = 15000');
-  const engine = new EssentiaEngine(config, { ffmpegPath });
+  // Its processes only start when there is something to analyze.
+  const engine = new EmbeddingPool(config, { ffmpegPath, warn: writes ? console.warn : () => {} });
   const analyzer = new TrackAnalyzer({ db, config, engine });
-  const signal = { stopped: false };
-  const stop = () => {
-    if (signal.stopped) process.exit(130);
-    signal.stopped = true;
-    console.log('\n[Embeddings] Stopping after this track. Press Ctrl+C again to stop now.');
-  };
-  process.on('SIGINT', stop);
-  process.on('SIGTERM', stop);
+  const lock = new AnalysisLock(resolveIndexPath());
+  const signal = watchStopSignals({
+    cancel: () => engine.close(),
+    onStop: ({ isGraceful }) =>
+      console.log(
+        isGraceful
+          ? '\n[Embeddings] Finishing the current tracks. Press Ctrl+C again to stop now.'
+          : '\n[Embeddings] Stopping.'
+      )
+  });
   try {
     if (options.command === 'status') await showStatus(analyzer, config);
     else if (options.command === 'similar')
       showSimilar(analyzer, config, options.text.join(' '), options.limit);
     else {
-      const result = await analyzeLibrary(analyzer, options, signal);
-      if (result.interrupted) process.exitCode = 130;
+      if (writes) {
+        await lock.acquire({
+          isCancelled: () => signal.stopped,
+          onWait: () => console.log('[Embeddings] Waiting for another analysis to finish…')
+        });
+        const { workers, threads, cpuSets } = engine.plan;
+        console.log(
+          `[Embeddings] ${workers} worker(s) with ${threads} thread(s),` +
+            ` CPUs ${cpuSets.map((cpus) => cpus?.join('+') || 'any').join(' ')}`
+        );
+      }
+      await analyzeLibrary(analyzer, options, signal);
     }
   } finally {
-    engine.close();
+    await engine.close();
+    lock.release();
     db.close();
-    process.off('SIGINT', stop);
-    process.off('SIGTERM', stop);
+    signal.dispose();
+    if (signal.stopped) process.exitCode = signal.exitCode;
   }
 }
 

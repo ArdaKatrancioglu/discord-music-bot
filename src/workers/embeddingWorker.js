@@ -1,8 +1,9 @@
 // Background process of the bot for audio analysis. Decoding, inference, hashing, and calculating
 // and writing the similarity graph all happen here, never on the event loop that sends audio.
 const os = require('os');
+const { AnalysisLock } = require('../core/analysisLock');
 const { ffmpegPath } = require('../core/binaries');
-const { EssentiaEngine } = require('../core/essentiaEngine');
+const { EmbeddingPool } = require('../core/embeddingPool');
 const { resolveIndexPath } = require('../core/libraryPaths');
 const { readSimilarityConfig } = require('../core/similarityConfig');
 const { openLibraryDatabase } = require('../database/store');
@@ -14,8 +15,10 @@ try {
   // Not permitted everywhere; the analysis also works at normal priority.
 }
 
-const config = readSimilarityConfig();
-const engine = new EssentiaEngine(config, { ffmpegPath });
+// Songs arrive one at a time here; EMBEDDING_WORKERS is for the bulk analysis.
+const config = { ...readSimilarityConfig(), workers: 1 };
+const engine = new EmbeddingPool(config, { ffmpegPath });
+const lock = new AnalysisLock(resolveIndexPath());
 const db = openLibraryDatabase(resolveIndexPath());
 // Nothing waits for this process, so it can give way to other writers.
 db.exec('PRAGMA busy_timeout = 15000');
@@ -23,17 +26,21 @@ const analyzer = new TrackAnalyzer({ db, config, engine });
 
 // The bot sends one request at a time.
 process.on('message', async ({ key }) => {
+  let result;
   try {
-    const result = await analyzer.analyze(key);
+    // A bulk analysis can take long, and may include this track. Its memory is needed there.
+    await lock.acquire({ onWait: () => engine.unload() });
+    const analyzed = await analyzer.analyze(key);
     // Also completes updates that an earlier process left unfinished.
-    const graph = analyzer.syncGraph();
-    process.send({ ...result, graph });
+    result = { ...analyzed, graph: analyzer.syncGraph() };
   } catch (error) {
-    process.send({ status: 'failed', error: error?.message || String(error) });
+    result = { status: 'failed', error: error?.message || String(error) };
   }
+  lock.release();
+  if (process.connected) process.send(result);
 });
 
-process.on('disconnect', () => {
-  engine.close();
+process.on('disconnect', async () => {
+  await engine.close();
   process.exit(0);
 });

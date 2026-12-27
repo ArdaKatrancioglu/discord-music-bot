@@ -9,6 +9,8 @@ services:
   discord-bot:
     build: .
     container_name: discord-music-bot
+    # Cleans up processes whose parent ended; the bot would leave them as <defunct>.
+    init: true
     restart: unless-stopped
     depends_on:
       - bgutil-pot
