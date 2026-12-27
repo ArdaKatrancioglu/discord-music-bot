@@ -20,6 +20,10 @@
     "migrate:layout": "node scripts/migrate-layout.js",
     "regression:lyrics": "node scripts/lyrics-regression.js",
     "compare:search": "node scripts/compare-search.js",
+    "embeddings:analyze": "node scripts/embeddings.js analyze",
+    "embeddings:status": "node scripts/embeddings.js status",
+    "embeddings:similar": "node scripts/embeddings.js similar",
+    "embeddings:benchmark": "node scripts/benchmark-embeddings.js",
     "check:lyrics-live": "node scripts/lyrics-live-check.js"
   },
   "keywords": [],

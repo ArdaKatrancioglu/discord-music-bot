@@ -103,6 +103,42 @@ const MIGRATIONS = [
     status TEXT NOT NULL CHECK (status IN ('synced', 'plain')),
     updated_at TEXT NOT NULL
   );
+  `,
+  `
+  -- Audio embeddings: normalized little-endian Float32 values. The file columns show whether the
+  -- audio changed; size and time avoid hashing files that were not touched.
+  CREATE TABLE track_embeddings (
+    track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+    embedding BLOB NOT NULL,
+    dimensions INTEGER NOT NULL CHECK (length(embedding) = dimensions * 4),
+    model_name TEXT NOT NULL,
+    model_version TEXT NOT NULL,
+    file_sha256 TEXT NOT NULL,
+    file_size INTEGER NOT NULL,
+    file_mtime_ms REAL NOT NULL,
+    analyzed_at TEXT NOT NULL
+  );
+
+  -- Directed edges from a track to its nearest neighbors, weighted by cosine similarity.
+  CREATE TABLE track_neighbors (
+    track_id INTEGER NOT NULL REFERENCES track_embeddings(track_id) ON DELETE CASCADE,
+    neighbor_id INTEGER NOT NULL REFERENCES track_embeddings(track_id) ON DELETE CASCADE,
+    similarity REAL NOT NULL,
+    PRIMARY KEY (track_id, neighbor_id),
+    CHECK (track_id <> neighbor_id)
+  ) WITHOUT ROWID;
+  CREATE INDEX track_neighbors_neighbor ON track_neighbors(neighbor_id);
+
+  -- Changes with every embedding or edge, so that a graph update calculated outside a
+  -- transaction notices when another process was faster.
+  CREATE TABLE similarity_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    revision INTEGER NOT NULL
+  );
+  INSERT INTO similarity_state(id, revision) VALUES(1, 0);
+  CREATE TRIGGER track_embeddings_deleted AFTER DELETE ON track_embeddings BEGIN
+    UPDATE similarity_state SET revision = revision + 1;
+  END;
   `
 ];
 

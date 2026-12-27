@@ -1,3 +1,5 @@
+const { NOOP_TRACE } = require('./perfService');
+
 function getAutoplayReferenceTrack(session) {
   if (session.queue?.length > 0) {
     return session.queue[session.queue.length - 1];
@@ -30,7 +32,38 @@ function shouldPrepareAutoplay(session) {
   return remainingSeconds <= (session.autoplayLookaheadSeconds || 60);
 }
 
-async function findNextAutoplayTrack(session) {
+// The next song from the library that sounds similar, or null to search for one instead.
+function findSimilarLibraryTrack(session, referenceTrack, trace) {
+  try {
+    // Loaded lazily for the same reason as autoplayService below.
+    const { findSimilarTrack } = require('./similarityService');
+    const selected = trace.measure(
+      'autoplay_selection_ms',
+      () => findSimilarTrack(session, referenceTrack),
+      (found) => ({ found: Boolean(found), similarity: found?.similarity.toFixed(3) })
+    );
+    if (!selected) return null;
+    const { track, similarity, selectionWeight } = selected;
+    console.log(
+      `[Autoplay] Similar track ${track.id} (similarity ${similarity.toFixed(3)},` +
+        ` chance ${(selectionWeight * 100).toFixed(0)}%)`
+    );
+    return {
+      url: `https://www.youtube.com/watch?v=${track.id}`,
+      title: track.title,
+      artist: track.artist || null,
+      source: 'similarity',
+      score: similarity,
+      referenceTrack,
+      selectionWeight
+    };
+  } catch (error) {
+    console.warn('[Autoplay] Similarity selection failed; searching instead:', error?.message);
+    return null;
+  }
+}
+
+async function findNextAutoplayTrack(session, trace = NOOP_TRACE) {
   if (!session.autoplay) {
     throw new Error('Autoplay is disabled.');
   }
@@ -44,6 +77,9 @@ async function findNextAutoplayTrack(session) {
   if (!referenceTrack) {
     throw new Error('No autoplay reference track found.');
   }
+
+  const similar = findSimilarLibraryTrack(session, referenceTrack, trace);
+  if (similar) return similar;
 
   if (!referenceTrack.url) {
     throw new Error(

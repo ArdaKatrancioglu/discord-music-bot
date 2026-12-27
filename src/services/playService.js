@@ -34,6 +34,7 @@ const {
 const { attachTrace, createTrace } = require('./perfService');
 const { prepareLyrics } = require('./lyricsService');
 const { createStatusMessage } = require('./statusMessageService');
+const { scheduleEmbedding } = require('./embeddingService');
 
 const { getDatabase } = require('../database/store');
 const { MusicMetadataRepository } = require('../database/musicMetadataRepository');
@@ -541,6 +542,8 @@ async function processPlayRequest(client, message, query, trace, prefetch) {
           error.message
         );
       }
+
+      scheduleEmbedding(libraryTrack);
 
       const track = {
         ...libraryTrack,

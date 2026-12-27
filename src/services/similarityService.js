@@ -1,0 +1,37 @@
+const { getTrackByKey, getTrackKey } = require('../core/musicIndex');
+const { readSimilarityConfig } = require('../core/similarityConfig');
+const { chooseSimilarTrack } = require('../core/similaritySelection');
+const { getDatabase } = require('../database/store');
+const { EmbeddingRepository } = require('../database/embeddingRepository');
+const { scheduleEmbedding } = require('./embeddingService');
+
+let repository;
+
+// The next autoplay song for a session, or null when the graph has no suitable one.
+function findSimilarTrack(session, referenceTrack) {
+  const config = readSimilarityConfig();
+  if (!config.enabled) return null;
+  repository ||= new EmbeddingRepository(getDatabase(), config.model);
+  const reference = getTrackKey(referenceTrack);
+  if (reference === null) return null;
+  if (!repository.vector(reference)) {
+    // Not analyzed yet, for example because the bot was restarted right after the download.
+    scheduleEmbedding(referenceTrack);
+    return null;
+  }
+  const keys = (tracks) =>
+    (tracks || [])
+      .filter(Boolean)
+      .map(getTrackKey)
+      .filter((key) => key !== null);
+  return chooseSimilarTrack({
+    embeddings: repository,
+    getTrack: getTrackByKey,
+    reference,
+    recent: keys(session.playedTracks),
+    excluded: keys([session.currentTrack, ...(session.queue || []), ...(session.loopQueue || [])]),
+    config
+  });
+}
+
+module.exports = { findSimilarTrack };

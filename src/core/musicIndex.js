@@ -104,6 +104,15 @@ function addTrackToCache(track) {
   return { ...refreshSnapshot(tracks.save(track)) };
 }
 
+// The internal key other tables use for a track, or null when it is not in the library.
+function getTrackKey(track) {
+  return tracks.findKey(track);
+}
+
+function getTrackByKey(key) {
+  return tracks.findByKey(key);
+}
+
 // The library's own artist names, which show which half of an unknown video title is the artist.
 function getArtistDirectory() {
   const library = allTracks();
@@ -159,7 +168,9 @@ module.exports = {
   indexPath,
   musicDir,
   getArtistDirectory,
+  getTrackByKey,
   getTrackFromCache,
+  getTrackKey,
   getTrackLyrics,
   addTrackToCache,
   updateTrackLyrics,

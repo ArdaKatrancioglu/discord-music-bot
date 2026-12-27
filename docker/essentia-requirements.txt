@@ -1,0 +1,3 @@
+# Audio embedding engine (Linux x86-64, Python 3.11). This Essentia build needs NumPy 1.x.
+essentia-tensorflow==2.1b6.dev1034
+numpy==1.26.4

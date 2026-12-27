@@ -29,7 +29,8 @@ const NOOP_TRACE = Object.freeze({
 });
 
 // Playback never waits for these stages.
-const BACKGROUND_STAGE = /^(?:discord_status|lyrics)/;
+const BACKGROUND_STAGE =
+  /^(?:discord_status|lyrics|embedding_|audio_decode_ms|similarity_|graph_update)/;
 
 function formatMs(value) {
   return Math.max(0, value).toFixed(1);

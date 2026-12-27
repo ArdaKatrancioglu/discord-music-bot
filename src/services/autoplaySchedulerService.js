@@ -88,7 +88,9 @@ function prepareAutoplay(session, { isRetry = false } = {}) {
   next.selection = (async () => {
     await previous;
     if (!next.claimed && !isUsable(session, next)) return null;
-    return next.trace.measure('autoplay_discovery', () => findNextAutoplayTrack(session));
+    return next.trace.measure('autoplay_discovery', () =>
+      findNextAutoplayTrack(session, next.trace)
+    );
   })();
   session.autoplaySearch = next.selection.catch(() => {});
   prepare(session, next, isRetry);

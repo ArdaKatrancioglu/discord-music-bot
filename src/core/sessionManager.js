@@ -31,6 +31,8 @@ const sessions = new Map();
 const retainedPlayerUis = new Map();
 const userDefaultVC = new Map();
 const IDLE_TIMEOUT_MS = 2 * 60 * 1000;
+// The longest exclusion window that can be configured for similarity autoplay.
+const PLAYED_TRACKS_LIMIT = 500;
 
 function clearIdleDisconnectTimer(session) {
   if (session?.idleDisconnectTimer) {
@@ -223,7 +225,8 @@ function createSession(guildId, channelId, adapterCreator, trace) {
     playerUiTimer: null,
 
     recentHistory: [],
-    recentHistoryLimit: 5
+    recentHistoryLimit: 5,
+    playedTracks: []
   };
 
   sessions.set(guildId, session);
@@ -358,6 +361,12 @@ async function startNextTrack(guildId) {
       })
     ].slice(0, limit);
   }
+
+  const { id, filePath, titleSan } = track;
+  session.playedTracks = [{ id, filePath, titleSan }, ...(session.playedTracks || [])].slice(
+    0,
+    PLAYED_TRACKS_LIMIT
+  );
 
   discardOutdatedAutoplay(session);
 

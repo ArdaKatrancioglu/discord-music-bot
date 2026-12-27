@@ -220,6 +220,8 @@ project/
 - Autoplay prepares the next song, including its lyrics, as soon as a song starts and the queue is
   empty, at most one song ahead. Queued songs always play first. A failed preparation is repeated
   once, about 60 seconds before the song ends.
+- Autoplay first looks for a similar song in the library, see [Similarity autoplay](#similarity-autoplay).
+  The next point is about its search on YouTube, which follows when there is none.
 - Autoplay excludes exact recent-history matches and uses lexical similarity for diversity.
   `AUTOPLAY_LEXICAL_REJECT_THRESHOLD` (default `0.93`) and
   `AUTOPLAY_LEXICAL_PENALTY_START` (default `0.83`) control its existing diversity behavior.
@@ -258,6 +260,9 @@ docker logs discord-music-bot 2>&1 | grep -E 'PERF.*status=(failed|cancelled)'
   with `cache=hit|miss` and `ready_before_end`), `autoplay_transition` (silence between the previous
   song and the autoplay song) and `autoplay_invalidated` (a prepared song that was not used, with the
   `reason`). `docker logs discord-music-bot 2>&1 | grep 'PERF.*autoplay_'` lists them.
+- Similarity adds `autoplay_selection_ms` to autoplay requests. Analyzing a new song logs
+  `embedding_model_load_ms`, `audio_decode_ms`, `embedding_inference_ms`, `embedding_total_ms`,
+  `similarity_compute_ms` and `graph_update_ms`, all in the background.
 - yt-dlp runs are broken down using the output they already print. Each line has
   `process=metadata|download` and `attempt=N`, and appears when that run ends or as it happens:
   - `process_spawn`, `process_first_output`, `process_startup` (launch until extraction starts)
@@ -285,6 +290,62 @@ docker logs discord-music-bot 2>&1 | grep -E 'PERF.*status=(failed|cancelled)'
 - Lyrics are searched while the audio downloads: `lyrics_prepare` covers that search, and
   `lyrics_persist` the write once the track itself is stored. `lyrics` is how long the player
   waited for them, usually nothing after `prepared=true`. They may be logged after the summary.
+
+## Similarity autoplay
+
+Autoplay continues with songs from the library that sound like the last one. Essentia's pretrained
+Discogs-EffNet model turns the audio of each song into 1280 numbers; titles and artists are not used.
+Everything runs locally on the CPU.
+
+### Analyze the library
+
+```sh
+docker compose build discord-bot     # installs Essentia and the model, and tests them
+docker compose stop discord-bot && cp -a data data-backup-embeddings
+docker compose up -d                 # also adds the new database tables
+
+docker compose exec discord-bot npm run embeddings:benchmark             # optional, reads only
+docker compose exec discord-bot npm run embeddings:analyze -- --dry-run  # optional
+docker compose exec discord-bot npm run embeddings:analyze
+docker compose exec discord-bot npm run embeddings:status
+docker compose exec discord-bot npm run embeddings:similar -- 'song title or video ID'
+```
+
+The bot can play music meanwhile. Ctrl+C stops after the current song; run the command again to
+continue. Songs without a readable audio file are reported and tried again by the next run. Only new
+songs, changed files and other model versions are analyzed; `--force` repeats all of them, and
+`--track VIDEO_ID` or `--limit N` select some. Songs downloaded later are analyzed automatically.
+
+### How it works
+
+- Each song points to its 15 nearest neighbors by cosine similarity. The edges are directed: a
+  neighbor does not have to point back. The graph is exact, and updates repair it by themselves.
+- Autoplay picks one of the neighbors at random, preferring closer ones. It leaves out recently
+  played and queued songs, near-identical recordings, missing files, and songs shorter than one or
+  longer than ten minutes. With fewer than three left, neighbors of neighbors are considered too.
+- If nothing suitable remains, or the last song has not been analyzed, autoplay searches on YouTube
+  as before. Once the library is analyzed, autoplay therefore mostly replays the library.
+- The bot analyzes in a separate low-priority process, which starts five seconds after a download
+  and ends after five idle minutes.
+
+| Variable in `.env`              | Default | Meaning                                                    |
+| :------------------------------ | :------ | :--------------------------------------------------------- |
+| `MUSIC_SIMILARITY`              | `true`  | `false` turns similar songs and automatic analysis off     |
+| `SIMILARITY_NEIGHBORS`          | `15`    | Neighbors per song; run `embeddings:analyze` after changes |
+| `AUTOPLAY_RECENT_WINDOW`        | `30`    | Songs before one may repeat, at most half of the library   |
+| `AUTOPLAY_MIN_SIMILARITY`       | `0.5`   | Less similar songs are never chosen                        |
+| `AUTOPLAY_TEMPERATURE`          | `0.05`  | Higher is more random, lower prefers the closest songs     |
+| `AUTOPLAY_DUPLICATE_SIMILARITY` | `0.985` | From here on, two files count as the same recording        |
+| `EMBEDDING_THREADS`             | `2`     | CPU cores used for the analysis                            |
+| `EMBEDDING_TIMEOUT_SECONDS`     | `900`   | Gives up on a single file after this time                  |
+
+Recreate the container with `docker compose up -d` after changing them. `embeddings:status` prints how
+similar neighbors are in this library, which helps to choose the two similarity limits.
+
+To go back to an older version of the bot, restore the backup: it refuses a newer database.
+
+Essentia is licensed under AGPL-3.0. Its models are available under CC BY-NC-SA 4.0, for
+non-commercial use. The image downloads both; neither is part of this repository.
 
 ## Legal Notice
 
@@ -333,6 +394,8 @@ All persistent state lives in one SQLite database, `data/bot.sqlite`:
 | `tracks`               | Library. `id` is a stable internal key, `video_id` the YouTube ID  |
 | `track_artists`        | Structured artists of a track, in order                            |
 | `track_lyrics`         | One complete TTML document per track, with source and status       |
+| `track_embeddings`     | One audio embedding per track, with its model and file fingerprint |
+| `track_neighbors`      | Similarity graph: the nearest neighbors of each track              |
 | `music_metadata_cache` | Cached YouTube Music lookups, including confirmed misses           |
 | `analytics_*`          | Counters, per-strategy attempts and errors, the last 200 events    |
 | `legacy_imports`       | Which JSON and lyrics files were imported, with their hash         |
