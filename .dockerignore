@@ -11,3 +11,8 @@ data
 cookies.txt
 
 reports
+
+# Local backups
+data-backup*
+data-before-*
+cookies*.txt*

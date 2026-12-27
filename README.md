@@ -196,7 +196,13 @@ project/
 ### Audio Quality
 
 - **`yt-dlp`** downloads the **`bestaudio`** format.
-- **`ffmpeg`** converts the downloaded audio to **`.mp3`**.
+- Downloads are cached as they are. During playback **`ffmpeg`** re-encodes them to Opus at
+  about 96 kbps.
+- `OPUS_PASSTHROUGH=true` in `.env` (off by default) sends the Opus audio of cached `.webm` files
+  to Discord without re-encoding it. Files that do not qualify, such as `.m4a`, files over 16 MiB
+  or unusual packet lengths, still play through `ffmpeg`. The log shows `[Playback]
+  audio=passthrough` or `audio=ffmpeg` with the reason. It uses more upload bandwidth, up to about
+  270 kbps for Premium audio. Set it to `false` and restart to go back; cached files are unchanged.
 
 ### Performance
 

@@ -7,6 +7,7 @@ const {
 } = require('@discordjs/voice');
 
 const { shuffle } = require('../utils/titleUtils');
+const { openOpusStream } = require('./opusPassthrough');
 const {
   clearAutoplayTimer,
   scheduleAutoplayCheck
@@ -352,11 +353,14 @@ async function startNextTrack(guildId) {
       throw new Error('Track has no audio file');
     }
     const isWebm = track.filePath.endsWith('.webm');
-    const resource = measureAudioResource(trace, () =>
-      createAudioResource(track.filePath, {
+    const resource = measureAudioResource(trace, () => {
+      const packets =
+        process.env.OPUS_PASSTHROUGH === 'true' ? openOpusStream(track.filePath) : null;
+      if (packets) return createAudioResource(packets, { inputType: StreamType.Opus });
+      return createAudioResource(track.filePath, {
         inputType: isWebm ? StreamType.WebmOpus : StreamType.Arbitrary
-      })
-    );
+      });
+    });
     const generation = session.playbackGeneration;
     watchPlayback(trace, {
       player: session.player,
