@@ -24,6 +24,9 @@
     "embeddings:status": "node scripts/embeddings.js status",
     "embeddings:similar": "node scripts/embeddings.js similar",
     "embeddings:benchmark": "node scripts/benchmark-embeddings.js",
+    "clusters:fit": "node scripts/clusters.js fit",
+    "clusters:status": "node scripts/clusters.js status",
+    "clusters:benchmark": "node scripts/benchmark-clusters.js",
     "check:lyrics-live": "node scripts/lyrics-live-check.js"
   },
   "keywords": [],

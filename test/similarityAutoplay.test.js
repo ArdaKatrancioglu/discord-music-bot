@@ -13,7 +13,9 @@ require.cache[autoplayService].exports = {
     return { selected: { track: { webpage_url: 'https://youtu.be/found', title: 'Found' } } };
   }
 };
-const { MODEL } = require('../src/core/similarityConfig');
+const { fitLibrary } = require('../scripts/clusters');
+const { MODEL, readSimilarityConfig } = require('../src/core/similarityConfig');
+const { ClusterRepository } = require('../src/database/clusterRepository');
 const { normalizeVector } = require('../src/core/embeddings');
 const { addTrackToCache, getTrackKey, musicDir } = require('../src/core/musicIndex');
 const { getDatabase } = require('../src/database/store');
@@ -70,6 +72,21 @@ test('autoplay follows the graph and leaves out played and queued songs', async 
     const n = tracks.findIndex((track) => next.url.endsWith(track.id));
     assert.ok(n > 3, `chose ${n}`);
   }
+  assert.equal(searched, 0);
+});
+
+test('the log shows the clusters, and unreadable clusters do not stop autoplay', async (t) => {
+  const current = session({ currentTrack: tracks[0] });
+  const lines = () => console.log.mock.calls.map((call) => call.arguments.join(' ')).join('\n');
+  await findNextAutoplayTrack(current);
+  assert.match(lines(), /cluster none -> none, bonus not applied/);
+  fitLibrary(getDatabase(), { ...readSimilarityConfig({}), clusterCount: 1 });
+  await findNextAutoplayTrack(current);
+  assert.match(lines(), /cluster 0 -> 0, bonus applied, weight \d\.\d+ -> \d\.\d+/);
+  t.mock.method(ClusterRepository.prototype, 'assignments', () => {
+    throw new Error('database disk image is malformed');
+  });
+  assert.equal((await findNextAutoplayTrack(current)).source, 'similarity');
   assert.equal(searched, 0);
 });
 

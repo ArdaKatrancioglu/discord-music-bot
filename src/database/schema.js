@@ -139,6 +139,40 @@ const MIGRATIONS = [
   CREATE TRIGGER track_embeddings_deleted AFTER DELETE ON track_embeddings BEGIN
     UPDATE similarity_state SET revision = revision + 1;
   END;
+  `,
+  `
+  -- The last K-Means fit of the embeddings; no row until the first one. cluster_count is the
+  -- requested number, a small library can have fewer. Replaced together with both tables below.
+  CREATE TABLE cluster_fit (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    revision INTEGER NOT NULL,
+    cluster_count INTEGER NOT NULL,
+    seed INTEGER NOT NULL,
+    model_name TEXT NOT NULL,
+    model_version TEXT NOT NULL,
+    track_count INTEGER NOT NULL,
+    inertia REAL NOT NULL,
+    iterations INTEGER NOT NULL,
+    fitted_at TEXT NOT NULL
+  );
+
+  -- Centroids are means of normalized embeddings, in the same format, but not normalized.
+  CREATE TABLE clusters (
+    id INTEGER PRIMARY KEY,
+    centroid BLOB NOT NULL,
+    dimensions INTEGER NOT NULL CHECK (length(centroid) = dimensions * 4)
+  );
+
+  CREATE TABLE track_clusters (
+    track_id INTEGER PRIMARY KEY REFERENCES track_embeddings(track_id) ON DELETE CASCADE,
+    cluster_id INTEGER NOT NULL REFERENCES clusters(id) ON DELETE CASCADE
+  );
+  CREATE INDEX track_clusters_cluster ON track_clusters(cluster_id);
+
+  -- An assignment is only valid for the embedding it was calculated from.
+  CREATE TRIGGER track_embeddings_changed AFTER UPDATE OF embedding ON track_embeddings BEGIN
+    DELETE FROM track_clusters WHERE track_id = NEW.track_id;
+  END;
   `
 ];
 

@@ -8,18 +8,26 @@ const MIN_DURATION_SECONDS = 60;
 const MAX_DURATION_SECONDS = 600;
 
 // Chooses in proportion to exp(similarity / temperature): the lower the temperature, the more the
-// closest tracks are preferred.
-function sampleBySimilarity(candidates, temperature, random = Math.random) {
+// closest tracks are preferred. `clusterBonus` raises the weight of candidates with `sameCluster`.
+function sampleBySimilarity(candidates, temperature, random = Math.random, clusterBonus = 0) {
   if (!candidates.length) return null;
   const highest = Math.max(...candidates.map((candidate) => candidate.similarity));
-  const weights = candidates.map(({ similarity }) =>
+  const baseWeights = candidates.map(({ similarity }) =>
     Math.exp((similarity - highest) / temperature)
+  );
+  const weights = baseWeights.map((weight, i) =>
+    candidates[i].sameCluster ? weight * (1 + clusterBonus) : weight
   );
   const total = weights.reduce((sum, weight) => sum + weight, 0);
   let roll = random() * total;
   let index = 0;
   while (index < candidates.length - 1 && (roll -= weights[index]) >= 0) index++;
-  return { ...candidates[index], selectionWeight: weights[index] / total };
+  return {
+    ...candidates[index],
+    baseWeight: baseWeights[index],
+    adjustedWeight: weights[index],
+    selectionWeight: weights[index] / total
+  };
 }
 
 function isPlayable(track, fileExists) {
@@ -31,7 +39,10 @@ function isPlayable(track, fileExists) {
 }
 
 // Walks one step through the graph. All tracks are given as internal keys; `recent` is ordered
-// from the last played one. Returns { key, track, similarity, selectionWeight } or null.
+// from the last played one. `clusterOf` returns the cluster of a key, or null when it has none; it
+// only affects the chances of the candidates that passed all other checks.
+// Returns null, or { key, track, similarity, cluster, referenceCluster, sameCluster, baseWeight,
+// adjustedWeight, selectionWeight, candidateCount }, where selectionWeight is the final chance.
 function chooseSimilarTrack({
   embeddings,
   getTrack,
@@ -39,6 +50,7 @@ function chooseSimilarTrack({
   recent = [],
   excluded = [],
   config,
+  clusterOf = () => null,
   random,
   fileExists = fs.existsSync
 }) {
@@ -72,7 +84,17 @@ function chooseSimilarTrack({
     for (const { id } of neighbors)
       for (const next of embeddings.neighbors(id, config.neighborCount)) consider(next.id);
   }
-  return sampleBySimilarity(candidates, config.temperature, random);
+  if (!candidates.length) return null;
+  const referenceCluster = clusterOf(reference);
+  for (const candidate of candidates) {
+    candidate.cluster = clusterOf(candidate.key);
+    candidate.sameCluster = referenceCluster !== null && candidate.cluster === referenceCluster;
+  }
+  return {
+    ...sampleBySimilarity(candidates, config.temperature, random, config.clusterBonus),
+    referenceCluster,
+    candidateCount: candidates.length
+  };
 }
 
 module.exports = { chooseSimilarTrack, sampleBySimilarity };

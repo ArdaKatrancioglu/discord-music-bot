@@ -3,9 +3,25 @@ const { readSimilarityConfig } = require('../core/similarityConfig');
 const { chooseSimilarTrack } = require('../core/similaritySelection');
 const { getDatabase } = require('../database/store');
 const { EmbeddingRepository } = require('../database/embeddingRepository');
+const { ClusterRepository } = require('../database/clusterRepository');
 const { scheduleEmbedding } = require('./embeddingService');
 
 let repository;
+let clusters;
+
+// Clusters only shift the chances, so autoplay goes on without them when they cannot be read.
+function clusterLookup(config) {
+  if (!config.clustering) return undefined;
+  try {
+    clusters ||= new ClusterRepository(getDatabase(), config.model);
+    // Read at once: a fit in another process could replace them between two lookups.
+    const assignments = clusters.assignments();
+    return (key) => assignments.get(key) ?? null;
+  } catch (error) {
+    console.warn('[Similarity] Clusters are unavailable:', error?.message);
+    return undefined;
+  }
+}
 
 // The next autoplay song for a session, or null when the graph has no suitable one.
 function findSimilarTrack(session, referenceTrack) {
@@ -30,7 +46,8 @@ function findSimilarTrack(session, referenceTrack) {
     reference,
     recent: keys(session.playedTracks),
     excluded: keys([session.currentTrack, ...(session.queue || []), ...(session.loopQueue || [])]),
-    config
+    config,
+    clusterOf: clusterLookup(config)
   });
 }
 

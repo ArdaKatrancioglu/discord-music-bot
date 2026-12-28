@@ -3,6 +3,7 @@ const { createHash } = require('crypto');
 const { pipeline } = require('stream/promises');
 const { normalizeVector } = require('../core/embeddings');
 const { EmbeddingRepository } = require('../database/embeddingRepository');
+const { ClusterRepository } = require('../database/clusterRepository');
 const { TrackRepository } = require('../database/trackRepository');
 
 async function hashFile(file) {
@@ -30,6 +31,7 @@ class TrackAnalyzer {
     this.engine = engine;
     this.tracks = new TrackRepository(db);
     this.embeddings = new EmbeddingRepository(db, config.model);
+    this.clusters = new ClusterRepository(db, config.model);
     this.active = new Map();
   }
 
@@ -73,8 +75,21 @@ class TrackAnalyzer {
     return { status: 'analyzed', details };
   }
 
+  // Completes the graph and the cluster assignments for the embeddings stored so far.
   syncGraph() {
-    return this.embeddings.syncGraph(this.config.neighborCount);
+    const graph = this.embeddings.syncGraph(this.config.neighborCount);
+    return { ...graph, clusteredTracks: this.assignClusters() };
+  }
+
+  // Autoplay works without clusters, so a problem with them is no reason to fail the analysis.
+  assignClusters() {
+    if (!this.config.clustering) return 0;
+    try {
+      return this.clusters.assignMissing();
+    } catch (error) {
+      console.warn('[Clusters] Could not assign new tracks:', error?.message);
+      return 0;
+    }
   }
 }
 

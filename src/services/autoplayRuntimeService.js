@@ -43,10 +43,14 @@ function findSimilarLibraryTrack(session, referenceTrack, trace) {
       (found) => ({ found: Boolean(found), similarity: found?.similarity.toFixed(3) })
     );
     if (!selected) return null;
-    const { track, similarity, selectionWeight } = selected;
+    const { track, similarity, selectionWeight, cluster, referenceCluster } = selected;
+    const { baseWeight, adjustedWeight } = selected;
     console.log(
       `[Autoplay] Similar track ${track.id} (similarity ${similarity.toFixed(3)},` +
-        ` chance ${(selectionWeight * 100).toFixed(0)}%)`
+        ` chance ${(selectionWeight * 100).toFixed(0)}%,` +
+        ` cluster ${referenceCluster ?? 'none'} -> ${cluster ?? 'none'},` +
+        ` bonus ${adjustedWeight !== baseWeight ? 'applied' : 'not applied'},` +
+        ` weight ${baseWeight.toFixed(4)} -> ${adjustedWeight.toFixed(4)})`
     );
     return {
       url: `https://www.youtube.com/watch?v=${track.id}`,

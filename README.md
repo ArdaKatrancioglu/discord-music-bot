@@ -309,6 +309,7 @@ docker compose exec discord-bot npm run embeddings:analyze -- --dry-run  # optio
 docker compose exec discord-bot npm run embeddings:analyze
 docker compose exec discord-bot npm run embeddings:status
 docker compose exec discord-bot npm run embeddings:similar -- 'song title or video ID'
+docker compose exec discord-bot npm run clusters:fit                     # see Clusters below
 ```
 
 To use all six cores for a large library, analyze six songs at once with one thread each. Several
@@ -347,9 +348,13 @@ songs, changed files and other model versions are analyzed; `--force` repeats al
 | `MUSIC_SIMILARITY`              | `true`  | `false` turns similar songs and automatic analysis off     |
 | `SIMILARITY_NEIGHBORS`          | `15`    | Neighbors per song; run `embeddings:analyze` after changes |
 | `AUTOPLAY_RECENT_WINDOW`        | `30`    | Songs before one may repeat, at most half of the library   |
-| `AUTOPLAY_MIN_SIMILARITY`       | `0.5`   | Less similar songs are never chosen                        |
+| `AUTOPLAY_MIN_SIMILARITY`       | `0.6`   | Less similar songs are never chosen                        |
 | `AUTOPLAY_TEMPERATURE`          | `0.05`  | Higher is more random, lower prefers the closest songs     |
 | `AUTOPLAY_DUPLICATE_SIMILARITY` | `0.985` | From here on, two files count as the same recording        |
+| `MUSIC_CLUSTERING`              | `true`  | `false` ignores clusters and stops assigning new songs     |
+| `MUSIC_CLUSTER_COUNT`           | `5`     | Clusters, 1 to 100; run `clusters:fit` after changes       |
+| `MUSIC_CLUSTER_SEED`            | `42`    | Makes a fit repeatable; run `clusters:fit` after changes   |
+| `AUTOPLAY_CLUSTER_BONUS`        | `0.1`   | Extra weight of the same cluster, 0 to 10; `0` is neutral  |
 | `EMBEDDING_WORKERS`             | `1`     | Songs that `embeddings:analyze` handles at once            |
 | `EMBEDDING_THREADS`             | `2`     | CPU cores used by each worker                              |
 | `EMBEDDING_AFFINITY`            | `true`  | `false` lets workers run on any CPU                        |
@@ -357,6 +362,29 @@ songs, changed files and other model versions are analyzed; `--force` repeats al
 
 Recreate the container with `docker compose up -d` after changing them. `embeddings:status` prints how
 similar neighbors are in this library, which helps to choose the two similarity limits.
+
+### Clusters
+
+K-Means groups the analyzed songs by sound. Autoplay slightly prefers songs from the cluster of the
+last one: with the default bonus their weight is 1.10 times as high. All other rules come first, the
+similarity itself does not change, and songs of other clusters stay possible. Clusters overlap and
+are not genres. Without a fit, autoplay works as before.
+
+```sh
+docker compose exec discord-bot npm run clusters:fit        # first fit, and every later one
+docker compose exec discord-bot npm run clusters:status
+docker compose exec discord-bot npm run clusters:benchmark  # optional, reads only
+```
+
+- The bot does not need a restart after a fit, which waits for a running analysis. If it fails, the
+  previous clusters stay.
+- New and changed songs join the nearest cluster right after their analysis, in the background. The
+  clusters themselves only change with `clusters:fit`; repeat it when the library has grown a lot.
+- `docker logs discord-music-bot 2>&1 | grep 'Similar track'` shows the clusters of both songs, the
+  similarity, whether the bonus was applied, and the weight before and after it.
+- `clusters:benchmark` simulates listening sessions with bonuses from 0 to 0.20 on the stored graph.
+  `--walks`, `--steps` and `--seed` change them. It shows what a bonus changes, not whether the music
+  fits better.
 
 ### Benchmark the analysis
 
@@ -426,6 +454,9 @@ All persistent state lives in one SQLite database, `data/bot.sqlite`:
 | `track_lyrics`         | One complete TTML document per track, with source and status       |
 | `track_embeddings`     | One audio embedding per track, with its model and file fingerprint |
 | `track_neighbors`      | Similarity graph: the nearest neighbors of each track              |
+| `cluster_fit`          | Settings, embedding model and time of the last K-Means fit         |
+| `clusters`             | The centroid of each cluster                                       |
+| `track_clusters`       | The cluster of each analyzed track                                 |
 | `music_metadata_cache` | Cached YouTube Music lookups, including confirmed misses           |
 | `analytics_*`          | Counters, per-strategy attempts and errors, the last 200 events    |
 | `legacy_imports`       | Which JSON and lyrics files were imported, with their hash         |
