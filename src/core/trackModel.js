@@ -18,4 +18,9 @@ function normalizeTrack({ lyrics: _lyrics, ...track }) {
   };
 }
 
-module.exports = { normalizeTrack };
+// For tracks of the library, which may lack a video ID.
+function isSameTrack(a, b) {
+  return a.id && b.id ? a.id === b.id : Boolean(a.filePath) && a.filePath === b.filePath;
+}
+
+module.exports = { isSameTrack, normalizeTrack };

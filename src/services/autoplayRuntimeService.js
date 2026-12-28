@@ -40,9 +40,10 @@ function logAutoplay(event, details) {
 
 function logSelection(referenceTrack, details) {
   logAutoplay('selection', {
-    reference_id: referenceTrack.id ?? null,
+    mode: 'autoplay',
+    reference_id: referenceTrack?.id ?? null,
     reference_key: null,
-    reference_title: referenceTrack.title ?? null,
+    reference_title: referenceTrack?.title ?? null,
     source: 'external-search',
     eligible_candidates: 0,
     fallback_reason: null,
@@ -52,7 +53,7 @@ function logSelection(referenceTrack, details) {
 
 // Chooses the next song from the library by its sound. Returns { selection } or, when a song has to
 // be searched for instead, { fallbackReason, referenceKey }.
-function selectFromGraph(session, referenceTrack, trace = NOOP_TRACE) {
+function selectFromGraph(session, referenceTrack, trace = NOOP_TRACE, mode = 'autoplay') {
   try {
     // Loaded lazily for the same reason as autoplayService below.
     const { findSimilarTrack } = require('./similarityService');
@@ -67,6 +68,7 @@ function selectFromGraph(session, referenceTrack, trace = NOOP_TRACE) {
     if (!selected) return { fallbackReason, referenceKey };
     const { track, similarity, selectionWeight, baseWeight, adjustedWeight } = selected;
     logSelection(referenceTrack, {
+      mode,
       reference_key: referenceKey,
       source: 'similarity-graph',
       eligible_candidates: selected.candidateCount,
@@ -93,10 +95,41 @@ function selectFromGraph(session, referenceTrack, trace = NOOP_TRACE) {
       }
     };
   } catch (error) {
-    console.warn('[Autoplay] Similarity selection failed; searching instead:', error?.message);
+    console.warn('[Autoplay] Similarity selection failed:', error?.message);
     return { fallbackReason: 'similarity-error' };
   }
 }
+
+// The next song in library mode, ready to play, or null when the library has none. It follows the
+// last played song in the graph. Without a suitable neighbor it is a random library song: this mode
+// never searches elsewhere. It is chosen only when it is needed, so it always fits that song.
+function findNextLibraryTrack(session) {
+  const { findRandomTrack } = require('./similarityService');
+  const referenceTrack = session.lastAutoplayReferenceTrack;
+  let { selection, fallbackReason, referenceKey } = referenceTrack
+    ? selectFromGraph(session, referenceTrack, NOOP_TRACE, 'library')
+    : { fallbackReason: 'no-reference' };
+  if (!selection) {
+    const libraryTrack = findRandomTrack(session, referenceTrack);
+    if (!libraryTrack) return null;
+    selection = { id: libraryTrack.id, source: 'library-random', libraryTrack };
+    logSelection(referenceTrack, {
+      mode: 'library',
+      reference_key: referenceKey ?? null,
+      source: 'library-random',
+      selected_id: libraryTrack.id,
+      selected_title: libraryTrack.title ?? null,
+      similarity: null,
+      cluster_bonus_applied: false,
+      fallback_reason: fallbackReason
+    });
+  }
+  const track = { ...selection.libraryTrack, source: 'cache' };
+  markAutoplayTrack(track, { selection });
+  return track;
+}
+
+const SOURCE_NAMES = { similarity: 'similarity-graph', 'library-random': 'library-random' };
 
 // How a track in the queue or player was chosen, until its playback has been logged.
 const autoplayTracks = new WeakMap();
@@ -114,7 +147,7 @@ function logAutoplayPlayback(track) {
     selected_id: selection.id ?? null,
     played_id: track.id ?? null,
     title: track.title ?? null,
-    source: selection.source === 'similarity' ? 'similarity-graph' : 'external-search',
+    source: SOURCE_NAMES[selection.source] || 'external-search',
     audio_cache: track.source === 'cache' ? 'hit' : 'miss',
     prefetched,
     // Whether the song was chosen before it was needed.
@@ -219,6 +252,7 @@ module.exports = {
   getAutoplayReferenceTrack,
   shouldPrepareAutoplay,
   findNextAutoplayTrack,
+  findNextLibraryTrack,
   logAutoplayPlayback,
   markAutoplayTrack,
   selectFromGraph

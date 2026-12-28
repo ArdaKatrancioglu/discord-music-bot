@@ -194,6 +194,82 @@ test.afterEach(async () => {
   for (const session of sessions.values()) clearIdleDisconnectTimer(session);
 });
 
+// Library mode (`!cache`). A skip ends the song a little later, as in the real player.
+// These tests come first, while the library only has the songs from above.
+async function nextSong(guild, how) {
+  const before = guild.playing;
+  if (how === 'skip') await guild.say('s');
+  else guild.end();
+  await until(
+    () =>
+      guild.playing && guild.playing !== before && guild.session.player.state.status === 'playing',
+    'the next song'
+  );
+  return guild.playing;
+}
+
+for (const how of ['skip', 'end']) {
+  test(`library mode follows the graph after each ${how}, without autoplay`, async () => {
+    const guild = newGuild();
+    await guild.say('!cache');
+    const first = guild.playing;
+    await until(() => guild.session.player.state.status === 'playing', 'the first song');
+    assert.equal(records('selection').at(-1).fallback_reason, 'no-reference');
+    for (let i = 0; i < 4; i++) {
+      const reference = guild.playing;
+      const track = await nextSong(guild, how);
+      assert.equal(isNear(track), isNear(first), `${reference.id} -> ${track.id}`);
+      const selection = records('selection').at(-1);
+      assert.equal(selection.mode, 'library');
+      assert.equal(selection.source, 'similarity-graph');
+      assert.equal(selection.reference_id, reference.id);
+      assert.equal(selection.selected_id, track.id);
+      assert.ok(selection.similarity >= 0.6);
+      assert.equal(selection.cluster_bonus_applied, true);
+      assert.equal(track.source, 'cache');
+      assert.deepEqual(guild.session.queue, []);
+      assert.equal(guild.session.repeatCache, true);
+      assert.equal(guild.session.autoplay, false);
+    }
+    assert.equal(new Set(guild.session.playedTracks.map((track) => track.id)).size, 5);
+    await until(() => records('playback').length === 5, 'the playback records');
+    for (const { selected_id, played_id, audio_cache } of records('playback'))
+      assert.deepEqual([selected_id, audio_cache], [played_id, 'hit']);
+    assert.deepEqual([searched, downloads], [[], []]);
+  });
+}
+
+test('the Library button starts the same mode', async (t) => {
+  const { startCachePlayback } = require('../src/services/cacheService');
+  const guild = newGuild();
+  await guild.say(`p ${near[0].url}`);
+  await guild.say('ss');
+  await sleep(10);
+  t.mock.method(Math, 'random', () => 0);
+  await startCachePlayback(guild.session, guild.session.guildId);
+  const first = guild.playing;
+  assert.deepEqual(guild.session.queue, []);
+  assert.equal(isNear(await nextSong(guild, 'skip')), isNear(first));
+});
+
+test('songs queued during library mode come first and become the reference', async () => {
+  const guild = newGuild();
+  await guild.say(`p ${near[0].url}`);
+  await guild.say(`p ${near[1].url}`);
+  await guild.say('!cache');
+  assert.equal(guild.session.queue.length, 1, 'a queued song survives the start of the mode');
+  await guild.say(`p ${far[0].url}`);
+  assert.equal((await nextSong(guild, 'skip')).id, near[1].id);
+  assert.equal((await nextSong(guild, 'end')).id, far[0].id);
+  for (const how of ['skip', 'end', 'skip'])
+    assert.ok(!isNear(await nextSong(guild, how)), 'continues from the queued song');
+  assert.equal(guild.session.repeatCache, true);
+  await guild.say('!cache off');
+  guild.end();
+  assert.equal(guild.playing, null);
+  assert.ok(sent.includes('Queue finished.'));
+});
+
 test('autoplay follows the graph through cached songs', async () => {
   const guild = newGuild();
   await guild.say(`p ${near[0].url}`);
@@ -211,11 +287,10 @@ test('autoplay follows the graph through cached songs', async () => {
   assert.deepEqual([searched, downloads], [[], []]);
 });
 
-test('turning autoplay on replaces the library shuffle', async () => {
+test('turning autoplay on replaces the library mode', async () => {
   const guild = newGuild();
   await guild.say(`p ${near[0].url}`);
   await guild.say('!cache');
-  assert.equal(guild.session.queue.length, near.length + far.length);
   await guild.say('ap');
   assert.equal(guild.session.autoplay, true);
   assert.equal(guild.session.repeatCache, false);
@@ -231,7 +306,7 @@ test('turning autoplay on replaces the library shuffle', async () => {
   assert.equal(guild.session.autoplayNext, null);
 });
 
-test('songs left over from a stopped shuffle do not hold autoplay back, queued ones do', async () => {
+test('queued songs outlast the library mode and come before autoplay', async () => {
   const guild = newGuild();
   await guild.say(`p ${near[0].url}`);
   await guild.say('!cache');
@@ -479,4 +554,65 @@ test('the analysis queue reports usable embeddings and no failures', (t) => {
     queue.finish({ status, details: { embedding_total_ms: 1 } });
   });
   assert.deepEqual(analyzed, [0, 1]);
+});
+
+test('without a neighbor library mode picks a random library song and never searches', async (t) => {
+  t.after(() => delete process.env.MUSIC_SIMILARITY);
+  const guild = newGuild();
+  await guild.say(`p ${link('localfirst1')}`);
+  downloads = [];
+  await guild.say('!cache');
+  const played = new Set([guild.playing.id]);
+  for (const [how, reason] of [
+    ['skip', 'reference-not-analyzed'],
+    ['end', 'similarity-disabled'],
+    ['skip', 'similarity-disabled']
+  ]) {
+    const track = await nextSong(guild, how);
+    const selection = records('selection').at(-1);
+    assert.equal(selection.source, 'library-random');
+    assert.equal(selection.fallback_reason, reason);
+    assert.equal(selection.selected_id, track.id);
+    assert.ok(fs.existsSync(track.filePath));
+    assert.ok(!played.has(track.id), 'recent songs are left out');
+    played.add(track.id);
+    process.env.MUSIC_SIMILARITY = 'false';
+  }
+  assert.deepEqual([searched, downloads], [[], []]);
+});
+
+test('the random choice obeys the same rules, and a single song repeats', () => {
+  const { findRandomTrack } = require('../src/services/similarityService');
+  const again = addSong('sameasnear1');
+  analyze(again, 'near', 0);
+  const long = addSong('toolong0001', { duration: 5000 });
+  const gone = { ...near[3], id: 'gone', filePath: '/gone.webm' };
+  const pick = (cachePool, reference, playedTracks = [reference]) =>
+    findRandomTrack({ cachePool, playedTracks }, reference)?.id;
+  for (let i = 0; i < 20; i++) {
+    const pool = [near[0], again, long, gone, near[1], near[2]];
+    assert.equal(pick(pool, near[0], [near[0], near[1]]), near[2].id);
+  }
+  assert.equal(pick([near[0], long], near[0]), long.id, 'better than a repetition');
+  assert.equal(pick([near[0]], near[0]), near[0].id);
+  assert.equal(pick([gone], near[0]), undefined);
+});
+
+test('library mode does not try a broken song forever', async () => {
+  const guild = newGuild();
+  await guild.say(`p ${near[0].url}`);
+  await guild.say('!cache');
+  const { player } = guild.session;
+  const play = player.play;
+  let attempts = 0;
+  player.play = () => {
+    attempts++;
+    throw new Error('cannot play');
+  };
+  guild.end();
+  await sleep(20);
+  assert.equal(guild.playing, null);
+  const library = require('../src/core/musicIndex').listAllCachedTracksUnique();
+  assert.ok(attempts > 1 && attempts <= library.length, `${attempts} attempts`);
+  player.play = play;
 });

@@ -71,8 +71,8 @@ function discardOutdatedAutoplay(session) {
 function prepareAutoplay(session, { isRetry = false, selection = null } = {}) {
   if (!session.autoplay || !session.autoplayClient || !session.autoplayMessage) return;
   if (!session.currentTrack || session.queue.length || !isActive(session)) return;
-  // Library shuffle refills the queue by itself.
-  if (session.repeatCache && session.cachePool?.length) return;
+  // Library mode chooses the next song by itself.
+  if (session.repeatCache) return;
   if (isUsable(session)) return;
   if (session.autoplayNext?.state === 'failed' && !isRetry) return;
   discard(session, 'replaced');
@@ -165,17 +165,13 @@ function deliver(session, next, track) {
   return require('./cacheService').queueTrackIntoSession(session, session.guildId, track);
 }
 
-// Autoplay and the library shuffle both decide what follows, so autoplay replaces the shuffle and
-// what is left of it in the queue. Songs that were queued by hand stay. Returns whether a shuffle
-// was ended.
+// Autoplay and library mode both decide what follows, so autoplay replaces it. Returns whether
+// library mode was on.
 function enableAutoplay(session) {
-  const shuffled = session.queue.filter((track) => track.libraryShuffle);
-  const endedShuffle = Boolean(session.repeatCache || shuffled.length);
+  const endedShuffle = Boolean(session.repeatCache);
   session.autoplay = true;
   session.repeatCache = false;
   session.cachePool = [];
-  cancelQueuedTraces(shuffled, 'autoplay-enabled');
-  session.queue = session.queue.filter((track) => !track.libraryShuffle);
   prepareAutoplay(session);
   return endedShuffle;
 }

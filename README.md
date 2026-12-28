@@ -181,8 +181,8 @@ project/
 | `!stop`                      | Stop and clear the queue                         |
 | `!bind` / `!unbind`          | Bind or unbind DM commands to a voice channel    |
 | `!use <guildId> <channelId>` | Manually set DM binding                          |
-| `!cache`                     | Start infinite random playback from cached songs |
-| `!cache off`                 | Stop the infinite playback loop                  |
+| `!cache`                     | Play similar songs from the library endlessly    |
+| `!cache off`                 | Stop after the current song and the queue        |
 | `l`                          | Toggle synchronized lyrics                       |
 | `!stats` / `stats`           | Show pipeline and playback analytics             |
 
@@ -337,8 +337,10 @@ songs, changed files and other model versions are analyzed; `--force` repeats al
   as before. Once the library is analyzed, autoplay therefore mostly replays the library.
 - A song that was just downloaded is not analyzed yet when it starts, so a song from YouTube is
   prepared first. Once the analysis is done, a similar song from the library replaces it.
-- Autoplay and the library shuffle (`!cache`) replace each other: turning autoplay on ends the shuffle
-  and removes its songs from the queue, but keeps songs that were queued by hand.
+- Library mode (`!cache`) starts with a random song and then chooses in the same way, after a skip as
+  well as at the end of a song. It needs no autoplay and never leaves the library: if nothing suitable
+  remains, a random library song follows. Songs that were queued by hand come first.
+- Autoplay and library mode replace each other: turning one on ends the other.
 - The bot analyzes in a separate low-priority process, which starts five seconds after a download
   and ends after five idle minutes. It always handles one song at a time.
 - Each worker is a process with its own copy of the model and its own CPUs, taken from those the
@@ -353,9 +355,10 @@ The log has a line for each choice and one when that song starts, with the detai
 docker logs discord-music-bot 2>&1 | grep -E '\[Autoplay\] (selection|playback)'
 ```
 
-- `selection`: the reference and selected song, `source` (`similarity-graph` or `external-search`),
-  `eligible_candidates`, `similarity`, both clusters, `cluster_bonus_applied` and, for a search, the
-  `fallback_reason`: `similarity-disabled`, `reference-not-in-library`, `reference-not-analyzed`,
+- `selection`: the `mode` (`autoplay` or `library`), the reference and selected song, `source`
+  (`similarity-graph`, `external-search`, or in library mode `library-random`),
+  `eligible_candidates`, `similarity`, both clusters, `cluster_bonus_applied` and, without a graph
+  choice, the `fallback_reason`: `no-reference` (first song), `similarity-disabled`, `reference-not-in-library`, `reference-not-analyzed`,
   `no-eligible-neighbor` or `similarity-error`.
 - `playback`: `audio_cache` (`hit` or `miss`), `prefetched`, and `selection_reused` when the song had
   been chosen before it was needed. `selected_id` and `played_id` are the same.

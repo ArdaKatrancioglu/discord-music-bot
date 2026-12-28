@@ -30,12 +30,13 @@ function sampleBySimilarity(candidates, temperature, random = Math.random, clust
   };
 }
 
+function hasSuitableLength({ duration }) {
+  return !duration || (duration >= MIN_DURATION_SECONDS && duration <= MAX_DURATION_SECONDS);
+}
+
 function isPlayable(track, fileExists) {
   if (!track?.id || !track.filePath) return false;
-  const { duration } = track;
-  if (duration && (duration < MIN_DURATION_SECONDS || duration > MAX_DURATION_SECONDS))
-    return false;
-  return fileExists(track.filePath);
+  return hasSuitableLength(track) && fileExists(track.filePath);
 }
 
 // Walks one step through the graph. All tracks are given as internal keys; `recent` is ordered
@@ -97,4 +98,4 @@ function chooseSimilarTrack({
   };
 }
 
-module.exports = { chooseSimilarTrack, sampleBySimilarity };
+module.exports = { chooseSimilarTrack, hasSuitableLength, sampleBySimilarity };

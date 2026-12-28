@@ -7,7 +7,6 @@ const {
 } = require('@discordjs/voice');
 
 const { performance } = require('perf_hooks');
-const { shuffle } = require('../utils/titleUtils');
 const { openOpusStream } = require('./opusPassthrough');
 const {
   cancelAutoplay,
@@ -16,6 +15,8 @@ const {
   prepareAutoplay,
   takeAutoplayTrack
 } = require('../services/autoplaySchedulerService');
+const { findNextLibraryTrack } = require('../services/autoplayRuntimeService');
+const { isSameTrack } = require('./trackModel');
 const { startLyricsWorker, stopLyricsWorker } = require('../services/lyricsService');
 const { recordPlaybackEnd, recordPlaybackStart } = require('../services/analyticsService');
 const {
@@ -182,6 +183,7 @@ function createSession(guildId, channelId, adapterCreator, trace) {
 
     repeatCache: false,
     cachePool: [],
+    unplayableTracks: [],
 
     looping: false,
     loopCount: 0,
@@ -268,7 +270,10 @@ function ensureSession(guildId, channelId, adapterCreator, trace = NOOP_TRACE) {
 
 // Forgets a track that cannot be started, so that repeating it cannot loop forever.
 function dropUnplayableTrack(session, track) {
-  session.cachePool = (session.cachePool || []).filter((item) => item !== track);
+  if (session.repeatCache) {
+    session.cachePool = (session.cachePool || []).filter((item) => !isSameTrack(item, track));
+    session.unplayableTracks = [...(session.unplayableTracks || []), track];
+  }
   if (!session.looping) return;
   session.loopQueue = session.loopQueue.filter((item) => item !== track);
   // playNext advances the index first, so step back to continue with the following track.
@@ -300,13 +305,9 @@ async function startNextTrack(guildId) {
   clearIdleDisconnectTimer(session);
   stopLyricsWorker(session);
 
-  if (!session.queue.length && session.repeatCache && session.cachePool?.length) {
-    session.queue = shuffle([...session.cachePool]);
-  }
-
   if (!session.queue.length && !(session.looping && session.currentTrack)) {
-    const prepared = takeAutoplayTrack(session);
-    if (prepared) session.queue.push(prepared);
+    const next = session.repeatCache ? findNextLibraryTrack(session) : takeAutoplayTrack(session);
+    if (next) session.queue.push(next);
   }
 
   if (!session.queue.length && !(session.looping && session.currentTrack)) {

@@ -46,6 +46,7 @@ function stopSession(session) {
 
   session.repeatCache = false;
   session.cachePool = [];
+  session.unplayableTracks = [];
 
   session.looping = false;
   session.loopCount = 0;

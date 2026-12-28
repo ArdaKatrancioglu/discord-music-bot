@@ -1,9 +1,8 @@
 const { listAllCachedTracksUnique } = require('../core/musicIndex');
 const { ensureSession, playNext, clearIdleDisconnectTimer } = require('../core/sessionManager');
-const { shuffle } = require('../utils/titleUtils');
 const { getBoundVoiceTarget, setBoundVoiceTarget } = require('./messageContextService');
 const { recordPlaybackEnd } = require('./analyticsService');
-const { cancelQueuedTraces, traceFor } = require('./perfService');
+const { traceFor } = require('./perfService');
 
 function queueTrackIntoSession(session, guildId, track) {
   const trace = traceFor(track);
@@ -26,9 +25,15 @@ function queueTrackIntoSession(session, guildId, track) {
   }
 }
 
-// Marked, so that autoplay can tell them from songs that were queued by hand.
-const toShuffleTracks = (tracks) =>
-  tracks.map((track) => ({ ...track, source: 'cache', libraryShuffle: true }));
+// Library mode: whenever the queue is empty, the player chooses the next library song itself, see
+// findNextLibraryTrack(). The queue only holds what users asked for, so that comes first.
+function enableLibraryMode(session, tracks) {
+  session.autoplay = false;
+  require('./autoplaySchedulerService').cancelAutoplay(session, 'library-shuffle');
+  session.cachePool = tracks;
+  session.unplayableTracks = [];
+  session.repeatCache = true;
+}
 
 async function startCachePlayback(session, guildId) {
   if (session.currentTrack) {
@@ -40,12 +45,9 @@ async function startCachePlayback(session, guildId) {
     return { startedImmediately: false, reason: 'empty', trackCount: 0 };
   }
 
-  session.autoplay = false;
-  require('./autoplaySchedulerService').cancelAutoplay(session, 'library-shuffle');
-  session.cachePool = toShuffleTracks(all);
-  session.repeatCache = true;
-  cancelQueuedTraces(session.queue, 'queue-replaced');
-  session.queue = shuffle([...session.cachePool]);
+  enableLibraryMode(session, all);
+  // Nothing is playing, so the first song is a random one.
+  session.lastAutoplayReferenceTrack = null;
   await playNext(guildId);
   return { startedImmediately: true, reason: null, trackCount: all.length };
 }
@@ -95,12 +97,7 @@ async function handleCacheCommand(client, message, content) {
     await startCachePlayback(session, targetGuildId);
     return message.reply('Shuffling the library.');
   } else {
-    session.autoplay = false;
-    require('./autoplaySchedulerService').cancelAutoplay(session, 'library-shuffle');
-    session.cachePool = toShuffleTracks(all);
-    session.repeatCache = true;
-    cancelQueuedTraces(session.queue, 'queue-replaced');
-    session.queue = shuffle([...session.cachePool]);
+    enableLibraryMode(session, all);
     return message.reply('Shuffling the library.');
   }
 }
