@@ -1,13 +1,18 @@
 const { performance } = require('perf_hooks');
-const { findNextAutoplayTrack } = require('./autoplayRuntimeService');
+const {
+  findNextAutoplayTrack,
+  logAutoplayPlayback,
+  selectFromGraph
+} = require('./autoplayRuntimeService');
 const { cancelQueuedTraces, createTrace, traceFor } = require('./perfService');
 
 // Prepares the next autoplay track while the current one plays, one track ahead at most. It stays
 // in session.autoplayNext, outside the queue, so that anything the user queues comes first:
-// { reference, state, selection, track, trace, startedAt }
+// { reference, state, selection, source, track, trace, startedAt }
 //   reference  the track it was chosen for; it may only follow that one
 //   state      'preparing', 'ready' (track is set) or 'failed'
 //   selection  promise of the chosen song
+//   source     how it was chosen, once that is known
 
 // The modules below need sessionManager, which in turn loads this file.
 const isActive = (session) =>
@@ -61,8 +66,9 @@ function discardOutdatedAutoplay(session) {
 }
 
 // Call whenever the next autoplay track could be needed; does nothing if it is not, or if it is
-// being prepared already. `isRetry` marks the second and last attempt for the current track.
-function prepareAutoplay(session, { isRetry = false } = {}) {
+// being prepared already. `isRetry` marks the second and last attempt for the current track, and
+// `selection` is a song that was chosen for it already.
+function prepareAutoplay(session, { isRetry = false, selection = null } = {}) {
   if (!session.autoplay || !session.autoplayClient || !session.autoplayMessage) return;
   if (!session.currentTrack || session.queue.length || !isActive(session)) return;
   // Library shuffle refills the queue by itself.
@@ -76,6 +82,7 @@ function prepareAutoplay(session, { isRetry = false } = {}) {
     reference: session.currentTrack,
     state: 'preparing',
     selection: null,
+    source: null,
     track: null,
     trace: createTrace(),
     startedAt: performance.now()
@@ -86,13 +93,14 @@ function prepareAutoplay(session, { isRetry = false } = {}) {
   // a time, and skipping through songs only searches for the last of them.
   const previous = session.autoplaySearch;
   next.selection = (async () => {
+    if (selection) return selection;
     await previous;
     if (!next.claimed && !isUsable(session, next)) return null;
     return next.trace.measure('autoplay_discovery', () =>
       findNextAutoplayTrack(session, next.trace)
     );
   })();
-  session.autoplaySearch = next.selection.catch(() => {});
+  if (!selection) session.autoplaySearch = next.selection.catch(() => {});
   prepare(session, next, isRetry);
 }
 
@@ -101,9 +109,11 @@ async function prepare(session, next, isRetry) {
   const isCurrent = () => isUsable(session, next);
   try {
     const selection = await next.selection;
+    next.source = selection?.source ?? null;
     if (isCurrent()) {
       const { handlePlayRequest } = require('./playService');
       await handlePlayRequest(session.autoplayClient, session.autoplayMessage, selection.url, {
+        autoplay: { selection },
         prefetch: {
           session,
           guildId: session.guildId,
@@ -155,6 +165,37 @@ function deliver(session, next, track) {
   return require('./cacheService').queueTrackIntoSession(session, session.guildId, track);
 }
 
+// Autoplay and the library shuffle both decide what follows, so autoplay replaces the shuffle and
+// what is left of it in the queue. Songs that were queued by hand stay. Returns whether a shuffle
+// was ended.
+function enableAutoplay(session) {
+  const shuffled = session.queue.filter((track) => track.libraryShuffle);
+  const endedShuffle = Boolean(session.repeatCache || shuffled.length);
+  session.autoplay = true;
+  session.repeatCache = false;
+  session.cachePool = [];
+  cancelQueuedTraces(shuffled, 'autoplay-enabled');
+  session.queue = session.queue.filter((track) => !track.libraryShuffle);
+  prepareAutoplay(session);
+  return endedShuffle;
+}
+
+// Call when a library track has been analyzed. A song that was downloaded just now has no embedding
+// when it starts, so its successor was searched for; the graph has priority if it has one after all.
+function reconsiderAutoplay(key) {
+  const { getTrackKey } = require('../core/musicIndex');
+  for (const session of require('../core/sessionManager').sessions.values()) {
+    const next = session.autoplayNext;
+    if (!next || next.source === 'similarity') continue;
+    if (!session.autoplay || session.queue.length || !isActive(session)) continue;
+    if (next.reference !== session.currentTrack || getTrackKey(next.reference) !== key) continue;
+    const { selection } = selectFromGraph(session, next.reference);
+    if (!selection) continue;
+    cancelAutoplay(session, 'reference-analyzed');
+    prepareAutoplay(session, { selection });
+  }
+}
+
 // Close to the end of the track, when a temporary problem may be over.
 function scheduleRetry(session) {
   const duration = Number(session.currentTrack?.duration);
@@ -187,8 +228,9 @@ function claimAutoplaySelection(session) {
   return selection;
 }
 
-// Reports how long it was silent between the previous track and an autoplay track.
+// Reports an autoplay track that starts, and how long it was silent before it.
 function noteAutoplayStarted(session) {
+  logAutoplayPlayback(session.currentTrack);
   const transition = session.autoplayTransition;
   const endedAt = session.playbackEndedAt;
   session.autoplayTransition = null;
@@ -203,9 +245,11 @@ module.exports = {
   cancelAutoplay,
   claimAutoplaySelection,
   discardOutdatedAutoplay,
+  enableAutoplay,
   isAutoplayPrepared,
   isAutoplayPreparing,
   noteAutoplayStarted,
   prepareAutoplay,
+  reconsiderAutoplay,
   takeAutoplayTrack
 };

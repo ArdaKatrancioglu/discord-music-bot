@@ -32,7 +32,7 @@ module.exports = {
         const next = await findNextAutoplayTrack(session);
 
         if (next) {
-          return handlePlayRequest(client, message, next.url);
+          return handlePlayRequest(client, message, next.url, { autoplay: { selection: next } });
         }
 
         return message.reply('No suitable next track found.');
@@ -54,7 +54,7 @@ module.exports = {
       const next = await findNextAutoplayTrack(session);
 
       if (next) {
-        return handlePlayRequest(client, message, next.url);
+        return handlePlayRequest(client, message, next.url, { autoplay: { selection: next } });
       }
 
       return message.reply('No suitable next track found.');

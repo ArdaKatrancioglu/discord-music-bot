@@ -22,9 +22,10 @@ class EmbeddingQueue {
     spawnWorker = () => fork(WORKER, [], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'] }),
     startDelayMs = START_DELAY_MS,
     idleExitMs = IDLE_EXIT_MS,
-    pauseMs = PAUSE_MS
+    pauseMs = PAUSE_MS,
+    onAnalyzed = () => {}
   } = {}) {
-    Object.assign(this, { config, spawnWorker, startDelayMs, idleExitMs, pauseMs });
+    Object.assign(this, { config, spawnWorker, startDelayMs, idleExitMs, pauseMs, onAnalyzed });
     this.pending = [];
     // Every track is tried once per run of the bot, so a broken file is not analyzed forever.
     this.seen = new Set();
@@ -101,6 +102,7 @@ class EmbeddingQueue {
     if (!task) return;
     this.current = null;
     this.report(task, result);
+    if (result.status === 'analyzed' || result.status === 'current') this.onAnalyzed(task.key);
     this.wait(this.pauseMs, () => this.next());
   }
 
@@ -136,10 +138,21 @@ class EmbeddingQueue {
   }
 }
 
-const queue = new EmbeddingQueue();
+// The current song may have a successor in the graph from now on.
+function reportAnalyzed(key) {
+  try {
+    // Loaded lazily, because the scheduler needs modules that load this file.
+    require('./autoplaySchedulerService').reconsiderAutoplay(key);
+  } catch (error) {
+    console.warn('[Autoplay] Could not use a new analysis:', error?.message);
+  }
+}
+
+const queue = new EmbeddingQueue({ onAnalyzed: reportAnalyzed });
 
 module.exports = {
   EmbeddingQueue,
   closeEmbeddingQueue: () => queue.close(),
+  reportAnalyzed,
   scheduleEmbedding: (track) => queue.schedule(track)
 };

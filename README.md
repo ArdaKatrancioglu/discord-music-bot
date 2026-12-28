@@ -335,6 +335,10 @@ songs, changed files and other model versions are analyzed; `--force` repeats al
   longer than ten minutes. With fewer than three left, neighbors of neighbors are considered too.
 - If nothing suitable remains, or the last song has not been analyzed, autoplay searches on YouTube
   as before. Once the library is analyzed, autoplay therefore mostly replays the library.
+- A song that was just downloaded is not analyzed yet when it starts, so a song from YouTube is
+  prepared first. Once the analysis is done, a similar song from the library replaces it.
+- Autoplay and the library shuffle (`!cache`) replace each other: turning autoplay on ends the shuffle
+  and removes its songs from the queue, but keeps songs that were queued by hand.
 - The bot analyzes in a separate low-priority process, which starts five seconds after a download
   and ends after five idle minutes. It always handles one song at a time.
 - Each worker is a process with its own copy of the model and its own CPUs, taken from those the
@@ -342,6 +346,19 @@ songs, changed files and other model versions are analyzed; `--force` repeats al
   calculate; one process writes all results and updates the graph after every 25 songs.
 - Only one analysis runs at a time. New downloads wait for a bulk analysis or a benchmark to end, and
   the other way around, so no song is analyzed twice (`data/cache/analysis.lock`).
+
+The log has a line for each choice and one when that song starts, with the details as JSON:
+
+```sh
+docker logs discord-music-bot 2>&1 | grep -E '\[Autoplay\] (selection|playback)'
+```
+
+- `selection`: the reference and selected song, `source` (`similarity-graph` or `external-search`),
+  `eligible_candidates`, `similarity`, both clusters, `cluster_bonus_applied` and, for a search, the
+  `fallback_reason`: `similarity-disabled`, `reference-not-in-library`, `reference-not-analyzed`,
+  `no-eligible-neighbor` or `similarity-error`.
+- `playback`: `audio_cache` (`hit` or `miss`), `prefetched`, and `selection_reused` when the song had
+  been chosen before it was needed. `selected_id` and `played_id` are the same.
 
 | Variable in `.env`              | Default | Meaning                                                    |
 | :------------------------------ | :------ | :--------------------------------------------------------- |

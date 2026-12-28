@@ -346,6 +346,7 @@ async function startNextTrack(guildId) {
   session.trackStartedAt = Date.now();
   session.pausedAt = null;
   session.pausedDurationMs = 0;
+  const previousReference = session.lastAutoplayReferenceTrack;
   session.lastAutoplayReferenceTrack = track;
 
   if (track?.url) {
@@ -401,6 +402,8 @@ async function startNextTrack(guildId) {
     trace.finish('failure', { reason: 'playback-start-failed' });
     recordPlaybackEnd(session, 'error');
     dropUnplayableTrack(session, track);
+    // Autoplay continues from the last song that was heard.
+    session.lastAutoplayReferenceTrack = previousReference;
     return startNextTrack(guildId);
   }
   recordPlaybackStart(session, track);

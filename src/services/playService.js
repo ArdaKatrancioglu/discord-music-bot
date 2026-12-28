@@ -35,6 +35,7 @@ const { attachTrace, createTrace } = require('./perfService');
 const { prepareLyrics } = require('./lyricsService');
 const { createStatusMessage } = require('./statusMessageService');
 const { scheduleEmbedding } = require('./embeddingService');
+const { markAutoplayTrack } = require('./autoplayRuntimeService');
 
 const { getDatabase } = require('../database/store');
 const { MusicMetadataRepository } = require('../database/musicMetadataRepository');
@@ -58,13 +59,19 @@ function uploaderFields(meta) {
 // With `prefetch`, the track is prepared for an existing session without touching the voice
 // connection or the text channel, and handed to prefetch.deliver() instead of the queue. It is
 // { session, guildId, trace, isCurrent, deliver }; work stops once isCurrent() returns false.
-async function handlePlayRequest(client, message, query, { receivedAt, prefetch } = {}) {
+// `autoplay` is { selection, reused } when autoplay chose the song.
+async function handlePlayRequest(
+  client,
+  message,
+  query,
+  { receivedAt, prefetch, autoplay } = {}
+) {
   const trace = prefetch?.trace || createTrace({ receivedAt });
   trace.event('request_received', {
     origin: prefetch ? 'autoplay-prefetch' : receivedAt === undefined ? 'autoplay' : 'command'
   });
   try {
-    return await processPlayRequest(client, message, query, trace, prefetch);
+    return await processPlayRequest(client, message, query, trace, { prefetch, autoplay });
   } catch (error) {
     trace.abort('unhandled-error');
     throw error;
@@ -86,7 +93,7 @@ function songMetadata({ duration, ...music }) {
   };
 }
 
-async function processPlayRequest(client, message, query, trace, prefetch) {
+async function processPlayRequest(client, message, query, trace, { prefetch, autoplay }) {
   const requestStartedAt = performance.now();
   // Links are often pasted without https://.
   const queryIsUrl = /^(https?:\/\/|www\.|((music|m)\.)?youtube\.com\/|youtu\.be\/)/i.test(query);
@@ -176,8 +183,12 @@ async function processPlayRequest(client, message, query, trace, prefetch) {
     session.autoplayMessage = message;
   }
 
-  const enqueue = (track) =>
-    prefetch ? prefetch.deliver(track) : queueTrackIntoSession(session, targetGuildId, track);
+  const enqueue = (track) => {
+    if (autoplay) markAutoplayTrack(track, { ...autoplay, prefetched: Boolean(prefetch) });
+    return prefetch
+      ? prefetch.deliver(track)
+      : queueTrackIntoSession(session, targetGuildId, track);
+  };
 
   function useCachedTrack(cached, { meta = null, matchSource = 'exact' } = {}) {
     trace.setCacheHit(true);
@@ -224,6 +235,12 @@ async function processPlayRequest(client, message, query, trace, prefetch) {
   }
 
   trace.phase('library_search');
+  // Chosen from the library, so looking it up again could only find something else.
+  if (autoplay?.selection.libraryTrack) {
+    trace.skip('lexical_search', 'cache-hit');
+    useCachedTrack(autoplay.selection.libraryTrack, { matchSource: 'youtube-id' });
+    return;
+  }
   // YouTube URLs carry the stable cache key. Avoid yt-dlp entirely on an ID hit.
   const urlVideoId = queryIsUrl ? extractYouTubeVideoId(query) : null;
   if (urlVideoId) {

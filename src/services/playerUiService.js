@@ -282,7 +282,7 @@ function buildPlayerPayload(session, { stopped = false } = {}) {
       .setLabel('Library')
       .setDisabled(!disabled)
   ];
-  if (!session.repeatCache && session.currentTrack?.source !== 'cache') {
+  if (!session.repeatCache) {
     secondRowButtons.push(
       new ButtonBuilder()
         .setCustomId(playerCustomId(session, 'autoplay'))
@@ -585,12 +585,12 @@ async function handlePlayerInteraction(interaction) {
     require('./lyricsService').wakeLyricsWorker(session);
     await requestPlayerUpdate(session, { force: true });
   } else if (action === 'autoplay') {
-    const { cancelAutoplay, prepareAutoplay } = require('./autoplaySchedulerService');
-    session.autoplay = !session.autoplay;
-    if (session.autoplay) {
+    const { cancelAutoplay, enableAutoplay } = require('./autoplaySchedulerService');
+    if (!session.autoplay) {
       session.autoplayClient = session.autoplayClient || interaction.client;
-      prepareAutoplay(session);
+      enableAutoplay(session);
     } else {
+      session.autoplay = false;
       cancelAutoplay(session, 'disabled');
     }
     await requestPlayerUpdate(session, { force: true });

@@ -5,7 +5,7 @@ const { handlePlayRequest } = require('../../services/playService');
 const {
   cancelAutoplay,
   claimAutoplaySelection,
-  prepareAutoplay
+  enableAutoplay
 } = require('../../services/autoplaySchedulerService');
 const { notify } = require('../../services/statusMessageService');
 const { requestPlayerUpdate } = require('../../services/playerUiService');
@@ -34,29 +34,31 @@ module.exports = {
 
       notify(message, 'Finding the next song…');
 
+      const claimed = claimAutoplaySelection(session);
       let next;
 
       try {
         // The song being prepared already is the next one; do not search for another.
-        next = await (claimAutoplaySelection(session) || findNextAutoplayTrack(session));
+        next = await (claimed || findNextAutoplayTrack(session));
       } catch (err) {
         console.error('[AutoplayCommand] ap now failed:', err);
         return message.reply('Couldn’t start autoplay. Please try again.');
       }
 
       if (!next) return message.reply('No suitable next track found.');
-      return handlePlayRequest(client, message, next.url);
+      return handlePlayRequest(client, message, next.url, {
+        autoplay: { selection: next, reused: Boolean(claimed) }
+      });
     }
 
-    session.autoplay = !session.autoplay;
-
-    if (session.autoplay) {
-      prepareAutoplay(session);
+    if (!session.autoplay) {
+      const endedShuffle = enableAutoplay(session);
       requestPlayerUpdate(session, { force: true }).catch(() => {});
 
-      return message.reply('Autoplay on.');
+      return message.reply(endedShuffle ? 'Autoplay on. Library shuffle off.' : 'Autoplay on.');
     }
 
+    session.autoplay = false;
     cancelAutoplay(session, 'disabled');
     requestPlayerUpdate(session, { force: true }).catch(() => {});
     return message.reply('Autoplay off.');

@@ -26,6 +26,10 @@ function queueTrackIntoSession(session, guildId, track) {
   }
 }
 
+// Marked, so that autoplay can tell them from songs that were queued by hand.
+const toShuffleTracks = (tracks) =>
+  tracks.map((track) => ({ ...track, source: 'cache', libraryShuffle: true }));
+
 async function startCachePlayback(session, guildId) {
   if (session.currentTrack) {
     return { startedImmediately: false, reason: 'playing', trackCount: 0 };
@@ -38,7 +42,7 @@ async function startCachePlayback(session, guildId) {
 
   session.autoplay = false;
   require('./autoplaySchedulerService').cancelAutoplay(session, 'library-shuffle');
-  session.cachePool = all.map((track) => ({ ...track, source: 'cache' }));
+  session.cachePool = toShuffleTracks(all);
   session.repeatCache = true;
   cancelQueuedTraces(session.queue, 'queue-replaced');
   session.queue = shuffle([...session.cachePool]);
@@ -93,7 +97,7 @@ async function handleCacheCommand(client, message, content) {
   } else {
     session.autoplay = false;
     require('./autoplaySchedulerService').cancelAutoplay(session, 'library-shuffle');
-    session.cachePool = all.map((track) => ({ ...track, source: 'cache' }));
+    session.cachePool = toShuffleTracks(all);
     session.repeatCache = true;
     cancelQueuedTraces(session.queue, 'queue-replaced');
     session.queue = shuffle([...session.cachePool]);

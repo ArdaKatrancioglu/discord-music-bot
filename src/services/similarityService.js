@@ -23,24 +23,25 @@ function clusterLookup(config) {
   }
 }
 
-// The next autoplay song for a session, or null when the graph has no suitable one.
+// The next autoplay song for a session as { selected, referenceKey }, or { fallbackReason } when the
+// graph has no suitable one.
 function findSimilarTrack(session, referenceTrack) {
   const config = readSimilarityConfig();
-  if (!config.enabled) return null;
+  if (!config.enabled) return { fallbackReason: 'similarity-disabled' };
   repository ||= new EmbeddingRepository(getDatabase(), config.model);
   const reference = getTrackKey(referenceTrack);
-  if (reference === null) return null;
+  if (reference === null) return { fallbackReason: 'reference-not-in-library' };
   if (!repository.vector(reference)) {
     // Not analyzed yet, for example because the bot was restarted right after the download.
     scheduleEmbedding(referenceTrack);
-    return null;
+    return { fallbackReason: 'reference-not-analyzed', referenceKey: reference };
   }
   const keys = (tracks) =>
     (tracks || [])
       .filter(Boolean)
       .map(getTrackKey)
       .filter((key) => key !== null);
-  return chooseSimilarTrack({
+  const selected = chooseSimilarTrack({
     embeddings: repository,
     getTrack: getTrackByKey,
     reference,
@@ -49,6 +50,11 @@ function findSimilarTrack(session, referenceTrack) {
     config,
     clusterOf: clusterLookup(config)
   });
+  return {
+    selected,
+    referenceKey: reference,
+    fallbackReason: selected ? null : 'no-eligible-neighbor'
+  };
 }
 
 module.exports = { findSimilarTrack };

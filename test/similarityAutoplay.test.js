@@ -79,10 +79,13 @@ test('the log shows the clusters, and unreadable clusters do not stop autoplay',
   const current = session({ currentTrack: tracks[0] });
   const lines = () => console.log.mock.calls.map((call) => call.arguments.join(' ')).join('\n');
   await findNextAutoplayTrack(current);
-  assert.match(lines(), /cluster none -> none, bonus not applied/);
+  assert.match(
+    lines(),
+    /"reference_cluster":null,"selected_cluster":null,"cluster_bonus_applied":false/
+  );
   fitLibrary(getDatabase(), { ...readSimilarityConfig({}), clusterCount: 1 });
   await findNextAutoplayTrack(current);
-  assert.match(lines(), /cluster 0 -> 0, bonus applied, weight \d\.\d+ -> \d\.\d+/);
+  assert.match(lines(), /"reference_cluster":0,"selected_cluster":0,"cluster_bonus_applied":true/);
   t.mock.method(ClusterRepository.prototype, 'assignments', () => {
     throw new Error('database disk image is malformed');
   });
