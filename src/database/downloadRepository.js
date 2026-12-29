@@ -29,14 +29,14 @@ class DownloadRepository {
           WHERE id = :id AND status = 'preparing'`
       ),
       markFailed: prepare(
-        'UPDATE download_requests SET status = :status WHERE id = :id AND status = :expectedStatus'
+        `UPDATE download_requests SET status = 'failed'
+          WHERE id = ? AND status IN ('preparing', 'ready')`
       ),
-      markExpired: prepare('UPDATE download_requests SET status = :status WHERE id = :id'),
-      clearArchive: prepare(
+      end: prepare(
         `UPDATE download_requests
             SET archive_path = NULL, archive_filename = NULL, archive_size = NULL,
                 status = 'expired'
-          WHERE id = :id`
+          WHERE id = ?`
       ),
       findByTokenHash: prepare('SELECT * FROM download_requests WHERE token_hash = ?'),
       findById: prepare('SELECT * FROM download_requests WHERE id = ?'),
@@ -51,7 +51,8 @@ class DownloadRepository {
       cleanupCandidates: prepare(
         `SELECT * FROM download_requests
           WHERE (status = 'ready' AND (expires_at <= :now OR accepted_requests >= max_requests))
-             OR status IN ('failed', 'expired')
+             OR status = 'failed'
+             OR (status = 'expired' AND expires_at <= :endedBefore)
              OR (status = 'preparing' AND created_at <= :staleBefore)`
       ),
       delete: prepare('DELETE FROM download_requests WHERE id = ?'),
@@ -102,22 +103,14 @@ class DownloadRepository {
     });
   }
 
+  // Also ends a request whose link was ready but never reached the user.
   markFailed(requestId) {
-    return transaction(
-      this.db,
-      () =>
-        this.statements.markFailed.run({
-          id: requestId,
-          status: 'failed',
-          expectedStatus: 'preparing'
-        }).changes > 0
-    );
+    return transaction(this.db, () => this.statements.markFailed.run(requestId).changes > 0);
   }
 
-  markExpired(requestId) {
-    return transaction(this.db, () =>
-      this.statements.markExpired.run({ id: requestId, status: 'expired' })
-    );
+  // The archive is gone; the row stays for a while so that the link can say why.
+  end(requestId) {
+    transaction(this.db, () => this.statements.end.run(requestId));
   }
 
   findByTokenHash(hash) {
@@ -157,10 +150,19 @@ class DownloadRepository {
   }
 
   // Rows whose archive may be removed once no transfer is active: expired or exhausted 'ready'
-  // rows, failed rows, and 'preparing' rows older than the stale threshold (crash leftovers).
-  cleanupCandidates({ now = new Date(), staleBefore = new Date(Date.now() - 30 * 60_000) } = {}) {
+  // rows, failed rows, 'preparing' rows older than the stale threshold (crash leftovers), and ended
+  // links that expired before endedBefore.
+  cleanupCandidates({
+    now = new Date(),
+    staleBefore = new Date(Date.now() - 30 * 60_000),
+    endedBefore = new Date(0)
+  } = {}) {
     return this.statements.cleanupCandidates
-      .all({ now: now.toISOString(), staleBefore: staleBefore.toISOString() })
+      .all({
+        now: now.toISOString(),
+        staleBefore: staleBefore.toISOString(),
+        endedBefore: endedBefore.toISOString()
+      })
       .map((row) => this.withTracks(row));
   }
 

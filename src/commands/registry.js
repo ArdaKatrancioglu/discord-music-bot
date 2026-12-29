@@ -16,6 +16,7 @@ const autoplayCommand = require('./actions/autoplayCommand');
 const lyricsCommand = require('./actions/lyricsCommand');
 const statsCommand = require('./actions/statsCommand');
 const downloadCommand = require('./actions/downloadCommand');
+const { parseDownloadCommand } = require('../services/downloadCommandService');
 
 module.exports = [
   {
@@ -92,11 +93,7 @@ module.exports = [
     handler: loopCommand
   },
   {
-    matches: (content) =>
-      content === 'download' ||
-      content === '!download' ||
-      content.startsWith('download ') ||
-      content.startsWith('!download '),
+    matches: (content) => parseDownloadCommand(content) !== null,
     handler: downloadCommand
   }
 ];

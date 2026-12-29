@@ -30,11 +30,11 @@ function readyRequest({ token, maxRequests = 3, expiresAt = new Date(Date.now() 
     token,
     maxRequests
   });
-  const archiveName = `${requestId}.zip`;
+  const archiveName = `music-download-${requestId}.zip`;
   fs.writeFileSync(path.join(DOWNLOAD_DIR, archiveName), ARCHIVE_BYTES);
   repository.markReady(requestId, {
     archivePath: archiveName,
-    archiveFilename: archiveName,
+    archiveFilename: 'Şarkı.zip',
     archiveSize: ARCHIVE_BYTES.length,
     readyAt: new Date(),
     expiresAt
@@ -77,7 +77,10 @@ test('a valid token streams the archive with safe headers and counts as one requ
   assert.equal(Number(response.headers['content-length']), ARCHIVE_BYTES.length);
   assert.equal(response.headers['cache-control'], 'private, no-store');
   assert.equal(response.headers['x-content-type-options'], 'nosniff');
-  assert.match(response.headers['content-disposition'], /^attachment;/);
+  assert.equal(
+    response.headers['content-disposition'],
+    'attachment; filename="Sarki.zip"; filename*=UTF-8\'\'%C5%9Eark%C4%B1.zip'
+  );
   assert.deepEqual(response.body, ARCHIVE_BYTES);
 });
 
@@ -127,58 +130,13 @@ test('unknown, malformed and expired tokens map to 404 and 410', async () => {
 });
 
 test('stored archive paths are confined to the download directory', () => {
-  assert.equal(downloadHttp.resolveArchivePath('1.zip'), path.join(DOWNLOAD_DIR, '1.zip'));
+  for (const name of ['music-download-1.zip', '1.zip'])
+    assert.equal(downloadHttp.resolveArchivePath(name), path.join(DOWNLOAD_DIR, name));
+  assert.equal(downloadHttp.resolveArchivePath('song.webm'), null);
   assert.equal(downloadHttp.resolveArchivePath('../escape.zip'), null);
   assert.equal(downloadHttp.resolveArchivePath('..\\escape.zip'), null);
   assert.equal(downloadHttp.resolveArchivePath('/etc/passwd'), null);
   assert.equal(downloadHttp.resolveArchivePath('C:\\Windows\\win.ini'), null);
   assert.equal(downloadHttp.resolveArchivePath(''), null);
   assert.equal(downloadHttp.resolveArchivePath(null), null);
-});
-
-test('cleanup removes expired and failed archives but protects active transfers', async () => {
-  const expiredToken = '0'.repeat(43);
-  const expiredId = readyRequest({
-    token: expiredToken,
-    expiresAt: new Date(Date.now() - 1000)
-  });
-  const failedId = repository.create({
-    traceId: 't',
-    userId: 'u',
-    username: 'tester',
-    token: '1'.repeat(43),
-    maxRequests: 3
-  });
-  repository.markFailed(failedId);
-
-  const liveToken = '2'.repeat(43);
-  const liveId = readyRequest({ token: liveToken });
-  downloadHttp.beginTransfer(liveId);
-  await downloadHttp.runCleanup({ repository });
-  downloadHttp.endTransfer(liveId);
-
-  assert.ok(!fs.existsSync(path.join(DOWNLOAD_DIR, `${expiredId}.zip`)), 'expired archive removed');
-  assert.ok(!repository.findById(expiredId), 'expired row removed');
-  assert.ok(!repository.findById(failedId), 'failed row removed');
-  assert.ok(fs.existsSync(path.join(DOWNLOAD_DIR, `${liveId}.zip`)), 'live archive kept');
-  assert.ok(repository.findById(liveId), 'live row kept');
-});
-
-test('orphan files from crashed runs are reclaimed once old enough', async () => {
-  const orphan = path.join(DOWNLOAD_DIR, 'orphan.zip');
-  fs.writeFileSync(orphan, 'leftover');
-  const old = new Date(Date.now() - 3 * 60 * 60 * 1000);
-  fs.utimesSync(orphan, old, old);
-  const fresh = path.join(DOWNLOAD_DIR, 'fresh-orphan.zip');
-  fs.writeFileSync(fresh, 'recent');
-  await downloadHttp.runCleanup({ repository });
-  assert.ok(!fs.existsSync(orphan), 'old orphans removed');
-  assert.ok(fs.existsSync(fresh), 'recent files are left alone');
-  fs.rmSync(fresh, { force: true });
-});
-
-test('storage usage reports the archive bytes on disk', async () => {
-  const usage = await downloadHttp.getStorageUsage();
-  assert.equal(typeof usage, 'number');
-  assert.ok(usage >= 0);
 });

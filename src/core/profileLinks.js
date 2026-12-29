@@ -56,6 +56,16 @@ function uploaderProfileUrl(track) {
   );
 }
 
+// The channel that uploaded the video, kept apart from the track's artists.
+function uploaderFields(meta) {
+  if (!meta?.uploader || !uploaderProfileUrl(meta)) return {};
+  return {
+    uploader: meta.uploader,
+    uploaderId: meta.uploaderId || null,
+    uploaderUrl: uploaderProfileUrl(meta)
+  };
+}
+
 // The displayed artist text in parts, each with its own profile URL or null. Corrected names
 // that no longer belong to a stored artist stay plain text.
 function artistCredits(track, text = track?.artist) {
@@ -76,4 +86,10 @@ function artistCredits(track, text = track?.artist) {
   });
 }
 
-module.exports = { artistCredits, artistProfileUrl, isChannelId, uploaderProfileUrl };
+module.exports = {
+  artistCredits,
+  artistProfileUrl,
+  isChannelId,
+  uploaderFields,
+  uploaderProfileUrl
+};

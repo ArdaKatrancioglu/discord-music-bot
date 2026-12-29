@@ -37,24 +37,11 @@ const { createStatusMessage } = require('./statusMessageService');
 const { scheduleEmbedding } = require('./embeddingService');
 const { markAutoplayTrack } = require('./autoplayRuntimeService');
 
-const { getDatabase } = require('../database/store');
-const { MusicMetadataRepository } = require('../database/musicMetadataRepository');
 const { normalizeTrack } = require('../core/trackModel');
-const { uploaderProfileUrl } = require('../core/profileLinks');
-const { YouTubeMusicResolver, applyMusicMetadata } = require('../core/youtubeMusicMetadata');
-const musicResolver = new YouTubeMusicResolver({
-  cache: new MusicMetadataRepository(getDatabase())
-});
-
-// The channel that uploaded the video, kept apart from the track's artists.
-function uploaderFields(meta) {
-  if (!meta?.uploader || !uploaderProfileUrl(meta)) return {};
-  return {
-    uploader: meta.uploader,
-    uploaderId: meta.uploaderId || null,
-    uploaderUrl: uploaderProfileUrl(meta)
-  };
-}
+const { uploaderFields } = require('../core/profileLinks');
+const { applyMusicMetadata } = require('../core/youtubeMusicMetadata');
+const { getMusicResolver } = require('./musicResolverService');
+const musicResolver = getMusicResolver();
 
 // With `prefetch`, the track is prepared for an existing session without touching the voice
 // connection or the text channel, and handed to prefetch.deliver() instead of the queue. It is

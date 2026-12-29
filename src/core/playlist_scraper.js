@@ -32,16 +32,18 @@ if (!ytDlpPath) {
 /* -------- Playlist kazıyıcı -------- */
 /**
  * input: playlist URL'si veya direk playlist ID'si (RDNGLxoKOvzu4 gibi)
- * çıktı: [{ id, title, url }, ...]
+ * çıktı: [{ id, title, url, playlistTitle }, ...]
+ * `limit` ends the listing after that many entries.
  */
-function getPlaylistTracks(input) {
+function getPlaylistTracks(input, { limit } = {}) {
   return new Promise((resolve, reject) => {
     const args = [
       '--flat-playlist', // sadece metadata
       '--encoding',
       'utf-8',
       '--print',
-      '%(id)s\t%(title)s', // her satır: id<TAB>title
+      '%(id)s\t%(title)s\t%(playlist_title|)s', // her satır: id<TAB>title<TAB>playlist
+      ...(limit ? ['--playlist-end', String(limit)] : []),
       input
     ];
 
@@ -62,13 +64,15 @@ function getPlaylistTracks(input) {
         return reject(new Error(`yt-dlp exited with code ${code}\n${err}`));
       }
 
-      const lines = out.trim().split(/\r?\n/).filter(Boolean);
+      // Only line breaks: the last column may be empty.
+      const lines = out.split(/\r?\n/).filter(Boolean);
       const items = lines.map((line) => {
-        const [id, title] = line.split('\t');
+        const [id, title, playlistTitle] = line.split('\t');
         return {
           id: id.trim(),
           title: (title || '').trim(),
-          url: `https://www.youtube.com/watch?v=${id.trim()}`
+          url: `https://www.youtube.com/watch?v=${id.trim()}`,
+          playlistTitle: (playlistTitle || '').trim() || null
         };
       });
 

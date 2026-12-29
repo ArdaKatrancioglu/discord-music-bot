@@ -1,6 +1,7 @@
-// Manual smoke test for the music download feature stack: ZIP generation, the download
-// repository and the HTTP delivery server, end to end against temporary storage. Not part of
-// the automated suite; run it with `node scripts/smoke-download.js`.
+// Manual smoke test of the delivery side only: ZIP generation, the download repository and the
+// HTTP server, against temporary storage. It involves neither Discord nor the search; the whole
+// workflow is covered by test/downloadWorkflow.test.js and test/downloadPlaylist.test.js.
+// Run it with `node scripts/smoke-download.js`.
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -9,7 +10,7 @@ process.env.BOT_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'dl-smoke-'));
 process.env.MUSIC_INDEX_PATH = path.join(process.env.BOT_DATA_DIR, 'index.json');
 process.env.DOWNLOAD_DIR = path.join(process.env.BOT_DATA_DIR, 'downloads');
 process.env.DOWNLOAD_PUBLIC_BASE_URL = 'https://music.example.com';
-process.env.DOWNLOAD_HTTP_PORT = '0';
+require('../src/core/downloadConfig').config.httpPort = 0; // Any free port.
 
 const { getDatabase } = require('../src/database/store');
 const { createArchive } = require('../src/services/zipArchiveService');
@@ -55,7 +56,7 @@ async function main() {
   repo.linkTracks(requestId, [null]);
   const expires = new Date(Date.now() + 600000);
   repo.markReady(requestId, {
-    archivePath: `${requestId}.zip`,
+    archivePath: `music-download-${requestId}.zip`,
     archiveFilename: `${requestId}.zip`,
     archiveSize: result.archiveSize,
     readyAt: new Date(),
@@ -63,7 +64,7 @@ async function main() {
   });
 
   fs.mkdirSync(process.env.DOWNLOAD_DIR, { recursive: true });
-  fs.copyFileSync(outPath, path.join(process.env.DOWNLOAD_DIR, `${requestId}.zip`));
+  fs.copyFileSync(outPath, path.join(process.env.DOWNLOAD_DIR, `music-download-${requestId}.zip`));
 
   // HTTP server.
   const server = await http.startDownloadHttpServer();
@@ -71,9 +72,9 @@ async function main() {
   console.log('server port:', port);
 
   const base = `http://127.0.0.1:${port}/download/`;
-  const get = (tok, headers = {}) =>
+  const get = (tok, options = {}) =>
     new Promise((resolve, reject) => {
-      const req = nodeHttp.request(base + tok, { headers }, (res) => {
+      const req = nodeHttp.request(base + tok, options, (res) => {
         let size = 0;
         res.on('data', (c) => {
           size += c.length;

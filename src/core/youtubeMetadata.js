@@ -73,6 +73,24 @@ function classifyYouTubeUrl(value) {
   }
 }
 
+// The canonical link of the playlist an address names, or null. A video opened from somebody's
+// playlist or album counts, as it does for playback; one opened from an endless mix does not.
+function extractYouTubePlaylistUrl(value) {
+  if (typeof value !== 'string') return null;
+  try {
+    const url = new URL(/^https?:\/\//i.test(value) ? value : `https://${value}`);
+    const hostname = url.hostname.toLowerCase().replace(/^(?:www|m|music)\./, '');
+    if (hostname !== 'youtube.com' && hostname !== 'youtu.be') return null;
+    const list = url.searchParams.get('list') || '';
+    if (!/^[\w-]{2,}$/.test(list)) return null;
+    const isListPage = hostname === 'youtube.com' && url.pathname === '/playlist';
+    if (!isListPage && !/^(?:PL|OLAK5uy_)[\w-]{10,}$/.test(list)) return null;
+    return `https://www.youtube.com/playlist?list=${list}`;
+  } catch {
+    return null;
+  }
+}
+
 function readMetadataResult(output) {
   const [line] = output.trim().split('\n');
   if (!line) throw new Error('YouTube returned no video.');
@@ -180,6 +198,8 @@ async function fetchMetadataWithFallback(
     fetcher = fetchMetadata,
     session = readSession(),
     cookiesAvailable = session.usable,
+    // Leaves a provider limit to the caller instead of asking again with the account.
+    stopAtProviderLimit = false,
     trace = NOOP_TRACE
   } = {}
 ) {
@@ -219,6 +239,8 @@ async function fetchMetadataWithFallback(
       };
       attempts.push(attempt);
       await callAttemptCallback(onAttempt, attempt);
+      const limited = attempt.classification === 'rate-limited' || /not a bot/i.test(error.message);
+      if (stopAtProviderLimit && limited) break;
     }
   }
 
@@ -231,6 +253,7 @@ module.exports = {
   classifyMetadataError,
   classifyYouTubeUrl,
   describeVideo,
+  extractYouTubePlaylistUrl,
   extractYouTubeVideoId,
   fetchMetadata,
   fetchMetadataWithFallback,

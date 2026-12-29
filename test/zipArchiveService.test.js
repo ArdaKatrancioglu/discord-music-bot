@@ -7,7 +7,7 @@ const { crc32 } = require('zlib');
 
 const {
   createArchive,
-  sanitizeArchiveName,
+  estimateArchiveSize,
   uniqueEntryName
 } = require('../src/services/zipArchiveService');
 
@@ -70,6 +70,10 @@ test('archives store files without compression and keep Unicode names intact', a
   assert.deepEqual(entry.data, contents, 'stored bytes match the source exactly');
   assert.equal(result.entryCount, 1);
   assert.equal(result.archiveSize, buffer.length);
+  assert.ok(
+    estimateArchiveSize([{ name: entry.name, size: contents.length }]) >= buffer.length,
+    'the reserved size is never too small'
+  );
   fs.rmSync(path.dirname(source), { recursive: true, force: true });
   fs.rmSync(outPath, { force: true });
 });
@@ -99,15 +103,6 @@ test('duplicate entry names inside one archive are de-duplicated', async () => {
   const used = new Set();
   assert.equal(uniqueEntryName('Song.opus', used), 'Song.opus');
   assert.equal(uniqueEntryName('Song.opus', used), 'Song (2).opus');
-  assert.equal(uniqueEntryName('Song.opus', used), 'Song (3).opus');
+  assert.equal(uniqueEntryName('SONG.opus', used), 'SONG (3).opus', 'also when only case differs');
   fs.rmSync(path.dirname(source), { recursive: true, force: true });
-});
-
-test('sanitizeArchiveName removes path-unsafe characters but preserves Unicode', () => {
-  assert.equal(sanitizeArchiveName('Şarkı: Adı? *<>|'), 'Şarkı Adı');
-  assert.equal(sanitizeArchiveName('../../etc/passwd'), 'etc passwd');
-  assert.equal(sanitizeArchiveName('  '), 'track');
-  assert.equal(sanitizeArchiveName(''), 'track');
-  assert.equal(sanitizeArchiveName('a'.repeat(400)).length, 150);
-  assert.ok(!sanitizeArchiveName('bad\u0000name').includes('\u0000'));
 });

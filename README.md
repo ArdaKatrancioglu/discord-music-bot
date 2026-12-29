@@ -42,6 +42,7 @@ It allows users to play, queue, pause, skip, and cache YouTube audio directly in
 
 - **Downloadable ZIP links**
   - `download <song name or URL>` packs a track into a ZIP and replies with a short-lived HTTPS link
+  - A playlist link becomes one ZIP, with progress in Discord and a bounded number of requests
   - The library is searched first; a track that is missing is acquired with the normal pipeline
   - Tokens are stored only as SHA-256 hashes, every token has a global request limit, and link
     previews, HEAD requests and Range requests never bypass it
@@ -192,7 +193,8 @@ project/
 | `!cache off`                 | Stop after the current song and the queue        |
 | `l`                          | Toggle synchronized lyrics                       |
 | `download`                   | Ask for a song name or URL, then prepare a ZIP   |
-| `download <query>`           | Prepare a ZIP link for a song name or URL        |
+| `download <query>`           | Prepare a ZIP link for a song, link or playlist  |
+| `download cancel`            | Cancel your downloads that are being prepared    |
 | `!stats` / `stats`           | Show pipeline and playback analytics             |
 
 ## Technical Notes
@@ -436,103 +438,130 @@ non-commercial use. The image downloads both; neither is part of this repository
 
 ## Music downloads
 
-`download` (or `!download`) turns a song into a ZIP archive that can be fetched over HTTPS. It
-never touches playback: no voice connection, no queue, no player.
+`download` (or `!download`) turns a song or a playlist into one ZIP archive that can be fetched over
+HTTPS. It never touches playback: no voice connection, no queue, no player.
 
-- `download <song name or YouTube URL>` prepares the archive immediately.
-- `download` on its own asks for a song name or URL. The next message of the same user is consumed
-  by the download session before any command router sees it, so a song name can never accidentally
-  trigger a playback command. `cancel` aborts, and the prompt expires after
-  `DOWNLOAD_SESSION_TIMEOUT_SECONDS`.
+- `download <song name, YouTube link or YouTube playlist link>` starts right away.
+- `download` on its own asks what to download. The next message of the same user answers it before
+  any command router sees it, so a song name can never trigger a playback command. `cancel` aborts,
+  and the prompt expires after `DOWNLOAD_SESSION_TIMEOUT_SECONDS`.
+- `download cancel`, or the button below a playlist's progress, cancels a running request.
+
+A video link that carries a playlist (`watch?v=…&list=PL…`) means the playlist, as it does for `p`.
+One opened from an endless mix (`list=RD…`) means the video. Spotify playlists are not supported.
 
 ### How it works
 
-1. The query is resolved against the local library first: the lexical/FTS5 search for a name, the
-   video ID for a link. Only when the library cannot provide the audio does the bot acquire the
-   track with the same pipeline as `!play` (including `USE_COOKIES` behaviour), and the result is
-   persisted to the library like any other download.
-2. The audio is packed into a ZIP in STORE mode: existing audio files are already compressed, so
-   there is no compression pass and memory stays flat regardless of archive size. The archive is
-   written into a parts folder and moved into place only when complete, so a crash never leaves a
-   half archive that looks finished.
-3. The bot replies with an embed and a **Download ZIP** button pointing at
-   `<DOWNLOAD_PUBLIC_BASE_URL>/download/<token>`.
+1. Every track is looked up in the library first: by name with the same search as playback, by video
+   ID for links and playlists, and by video ID again once a name led to a video.
+2. Missing tracks are acquired with the pipeline of `!play` and stored in the library like any other
+   download. All requests share one queue (see below).
+3. The audio is packed unchanged into a ZIP in STORE mode. It is streamed from file to file, so
+   memory use does not depend on the size. The archive is written into a parts folder and moved into
+   place only when complete.
+4. The bot replies with a **Download ZIP** button pointing at
+   `<DOWNLOAD_PUBLIC_BASE_URL>/download/<token>`. The lifetime of the link starts now.
 
-Playlists are not supported yet; a playlist link is refused with a clear message.
+One track gives `<artist> - <title>.zip`, several give `<Discord username> icin <count> muzik.zip`.
+Files inside are named `<artist> - <title>.<original extension>`. The artist is left out when it is
+unknown or already part of the title. Names keep Unicode and stay below 255 bytes.
+
+A track that fails does not end a playlist. The result is then marked as partial and shows how many
+tracks are missing. When every track fails there is no archive and no link.
+
+### Acquisition queue
+
+- At most `DOWNLOAD_ACQUISITION_CONCURRENCY` acquisitions run at once in the whole bot, and two never
+  start within `DOWNLOAD_ACQUISITION_INTERVAL_MS`. Listing a playlist and searching count as well.
+- Requests take turns, so a single song does not wait for somebody's playlist. A track that several
+  requests need is acquired once.
+- Playback never waits in this queue. While it downloads something itself, it takes places from it.
+- Network problems are retried with growing, randomized delays. Refusals are not.
+- A rate limit pauses the whole queue, for as long as the provider says when it does. The bot does
+  not try another account or client instead. If the pause would exceed
+  `DOWNLOAD_ACQUISITION_MAX_PAUSE_SECONDS`, or limits keep coming, waiting tracks count as failed.
+
+`node scripts/benchmark-downloads.js` measures playlists of 1 to 100 tracks against a simulated
+provider, without network access and without touching the library.
 
 ### Security model
 
 - The token is 32 random bytes, base64url. Only its SHA-256 hash reaches the database, so a leaked
   database cannot hand out archives, and the raw token is never logged or recorded in analytics.
 - Every token accepts `DOWNLOAD_MAX_REQUESTS_PER_TOKEN` downloads **in total**, counted by one
-  atomic SQLite update shared by all clients. The counter only moves for accepted requests, so
-  concurrent requests cannot both take the last slot.
+  atomic SQLite update shared by all clients.
 - HEAD requests and link-preview bots (Discord, Twitter, WhatsApp, Slack, search engines, …) never
   consume a request and never receive the archive body; they only prove the link resolves.
 - Range requests are answered with the full body as `200`: a resumed or interrupted transfer always
   counts exactly once and can never be used to fetch extra copies.
-- Unknown or malformed tokens get `404`; expired links get `410`; exhausted tokens get `429`.
-- Stored archive paths are always plain basenames inside the download directory. Traversal, absolute
-  paths and symlinks are refused, both for serving and for deletion.
-- Archives stream from disk straight to the client; nothing is buffered in memory. Responses carry
-  `Cache-Control: private, no-store` and `X-Content-Type-Options: nosniff`.
-- A maintenance pass removes expired, exhausted, failed and stale (`preparing` too long) archives,
-  plus orphan files left by crashed runs once they are older than two hours. An archive is never
-  removed while an HTTP transfer is active for it.
-- New archives are refused while the download directory holds more than `DOWNLOAD_MAX_STORAGE_BYTES`.
+- Unknown or malformed tokens get `404`; expired links get `410`; exhausted tokens get `429`. An
+  ended link is remembered for a day, without its archive.
+- Responses carry `Cache-Control: private, no-store` and `X-Content-Type-Options: nosniff`.
+
+### Temporary files
+
+- A maintenance pass removes the archives of expired, exhausted and failed requests. It never removes
+  one during a transfer or while its request is being prepared. A transfer ends when it makes no
+  progress for `DOWNLOAD_TRANSFER_IDLE_SECONDS`, or after `DOWNLOAD_TRANSFER_MAX_SECONDS` in total.
+- Whatever a crash left behind is removed at the next start, before the bot accepts commands.
+- Only regular files named `music-download-<number>.zip`, or recorded in the bot's own table, are ever
+  deleted. The bot refuses to use a `DOWNLOAD_DIR` that contains the application or the library data,
+  or overlaps the music or cache directory, also when it does so through a link.
+- The size of an archive is reserved before it is written, so simultaneous requests cannot exceed
+  `DOWNLOAD_MAX_STORAGE_BYTES` together.
 
 ### Configuration
 
-All variables are optional and read once at startup. The feature is enabled by default, but without
-`DOWNLOAD_PUBLIC_BASE_URL` no links can be generated.
+All variables are optional and read once at startup. Without a valid `DOWNLOAD_PUBLIC_BASE_URL` every
+request is refused before any work is done.
 
 | Variable | Default | Purpose |
 | :-- | :-- | :-- |
 | `DOWNLOAD_ENABLED` | `true` | `false` turns the command and the HTTP server off. |
-| `DOWNLOAD_PUBLIC_BASE_URL` | empty | HTTPS address of the reverse proxy, e.g. `https://music.example.com`. |
+| `DOWNLOAD_PUBLIC_BASE_URL` | empty | Public address of the links, e.g. `https://music.example.com`. |
 | `DOWNLOAD_HTTP_PORT` | `8097` | Internal HTTP port of the archive server. |
 | `DOWNLOAD_TOKEN_TTL_SECONDS` | `600` | Link lifetime from readiness (minimum 30). |
 | `DOWNLOAD_MAX_REQUESTS_PER_TOKEN` | `5` | Downloads accepted per token (minimum 1). |
+| `DOWNLOAD_TRANSFER_IDLE_SECONDS` | `60` | Ends a transfer without progress (minimum 5). |
+| `DOWNLOAD_TRANSFER_MAX_SECONDS` | `3600` | Ends any transfer after this time (minimum 60). |
 | `DOWNLOAD_DIR` | `<data dir>/downloads` | Where temporary archives live. |
 | `DOWNLOAD_CLEANUP_INTERVAL_MS` | `60000` | Maintenance pass interval (minimum 5000). |
 | `DOWNLOAD_ARCHIVE_CONCURRENCY` | `2` | ZIP archives built at the same time. |
-| `DOWNLOAD_MAX_STORAGE_BYTES` | 2 GiB | Refuse new archives above this temporary usage. |
+| `DOWNLOAD_MAX_ARCHIVE_BYTES` | 1 GiB | Largest single archive (at most 4095 MiB). |
+| `DOWNLOAD_MAX_STORAGE_BYTES` | 2 GiB | All temporary archives together. |
 | `DOWNLOAD_SESSION_TIMEOUT_SECONDS` | `60` | Lifetime of the interactive prompt (minimum 10). |
+| `DOWNLOAD_MAX_ACTIVE_PER_USER` | `2` | Requests one user can have in preparation. |
+| `DOWNLOAD_MAX_PLAYLIST_TRACKS` | `100` | Longer playlists are refused. |
+| `DOWNLOAD_PROGRESS_INTERVAL_MS` | `2500` | Least time between progress edits (minimum 1000). |
+| `DOWNLOAD_ACQUISITION_CONCURRENCY` | `2` | Acquisitions at the same time (at most 8). |
+| `DOWNLOAD_ACQUISITION_INTERVAL_MS` | `500` | Least time between two starts. |
+| `DOWNLOAD_ACQUISITION_MAX_RETRIES` | `3` | Retries per track, `0` for none (at most 10). |
+| `DOWNLOAD_ACQUISITION_MAX_PAUSE_SECONDS` | `300` | Longest pause a request waits for. |
 
-`!stats` reports the feature separately from playback: preparations, local hits vs new acquisitions,
-archive time and bytes, link outcomes, and cleanup totals.
+`!stats` reports the feature separately from playback. Every finished request also writes one
+`[Download] dl-…` line with its numbers to the log, whether or not `PERF_LOGGING` is on.
 
 ### Deployment
 
-The bot serves the archives on an internal HTTP port and never opens a public port itself. HTTPS is
-terminated by a reverse proxy on the same host; the token in the URL is the only credential.
+The bot serves the archives on an internal HTTP port and never opens a public port itself. Docker
+Compose publishes it on the host's loopback interface only. The token in the URL is the only
+credential, so whatever forwards requests should not log full addresses.
 
-With Docker Compose the internal port is published on loopback only, so the host — and the reverse
-proxy running on it — can reach it:
+With a Cloudflare Tunnel, let `cloudflared` on the host forward the public hostname to that port and
+set `DOWNLOAD_PUBLIC_BASE_URL` in `.env` to the same hostname:
 
 ```yaml
-ports:
-  # Internal HTTP server for download links. Bound to loopback so only the host (and the
-  # Nginx reverse proxy running on it) can reach it; no public port is exposed.
-  - '127.0.0.1:${DOWNLOAD_HTTP_PORT:-8097}:${DOWNLOAD_HTTP_PORT:-8097}'
+# ~/.cloudflared/config.yml
+ingress:
+  - hostname: music.example.com
+    service: http://127.0.0.1:8097
+  - service: http_status:404
 ```
 
-To put links behind HTTPS with Nginx:
+`docker/nginx-download.conf` is an alternative for servers that run Nginx.
 
-1. Copy `docker/nginx-download.conf` to `/etc/nginx/sites-available/music-download.conf`.
-2. Replace `music.example.com` and the certificate paths with your own domain and certificates.
-3. `ln -s /etc/nginx/sites-available/music-download.conf /etc/nginx/sites-enabled/`
-4. `nginx -t && systemctl reload nginx`
-5. Set `DOWNLOAD_PUBLIC_BASE_URL=https://music.example.com` in the bot's `.env` and restart it.
-
-If an HTTPS server block for the bot already exists, merge the `location /download/` block from the
-sample config into it instead of adding a second server block. The proxy must not buffer responses
-(the sample sets `proxy_buffering off`), because archives stream from disk and buffering would put
-archive contents into temporary files. Do not rewrite the bot's response headers.
-
-Archives live in `data/downloads/` inside the bind-mounted data directory, so they survive restarts
-and are cleaned automatically; nothing needs to be pruned by hand. Downloads use the same acquisition
-pipeline as playback and are subject to the same copyright rules as everything else in this bot.
+Downloads use the same acquisition pipeline as playback and are subject to the same copyright rules
+as everything else in this bot. Only share what you are allowed to share.
 
 ## Legal Notice
 

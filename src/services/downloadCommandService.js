@@ -6,9 +6,15 @@
 // never accidentally trigger a playback command.
 const { EmbedBuilder } = require('discord.js');
 const { config } = require('../core/downloadConfig');
-const { prepareDownload } = require('./musicDownloadService');
+const { startDownload } = require('./musicDownloadService');
 
 const sessions = new Map();
+
+// What follows the command, '' for the bare command, or null for any other message.
+function parseDownloadCommand(content) {
+  const match = /^!?download(?:\s+([\s\S]*))?$/.exec(content);
+  return match ? (match[1] || '').trim() : null;
+}
 
 function sessionKey(message) {
   const guildId = message.guild?.id || 'dm';
@@ -63,21 +69,26 @@ function startDownloadSession(message) {
 async function tryHandleDownloadFollowUp(message) {
   if (message.author?.bot) return false;
   const key = sessionKey(message);
-  const session = clearSession(key);
-  if (!session) return false;
-
+  if (!sessions.has(key)) return false;
   const content = String(message.content || '').trim();
-  if (!content) return true; // An empty message still belongs to the session; ignore it.
+  if (!content) return true; // For example an attachment: the prompt keeps waiting.
+  const session = clearSession(key);
+  // Typing the command again answers the prompt with it, or asks again.
+  if (parseDownloadCommand(content) !== null) {
+    notify(session.prompt, 'Replaced by a newer download request.');
+    return false;
+  }
   if (content.toLowerCase() === 'cancel') {
     notify(session.prompt, 'Download cancelled.');
     return true;
   }
-  await prepareDownload({ message, query: content, receivedAt: Date.now() });
+  await startDownload({ message, query: content });
   return true;
 }
 
 module.exports = {
   sessions,
+  parseDownloadCommand,
   startDownloadSession,
   tryHandleDownloadFollowUp,
   clearSession,

@@ -1,14 +1,18 @@
-const { prepareDownload } = require('../../services/musicDownloadService');
-const { startDownloadSession } = require('../../services/downloadCommandService');
+const { cancelDownloads, startDownload } = require('../../services/musicDownloadService');
+const {
+  parseDownloadCommand,
+  startDownloadSession
+} = require('../../services/downloadCommandService');
 
 module.exports = {
   async execute({ message, content, receivedAt }) {
-    let query = content;
-    if (query.startsWith('!download')) query = query.slice('!download'.length);
-    else if (query.startsWith('download')) query = query.slice('download'.length);
-    query = query.trim();
+    const query = parseDownloadCommand(content);
     // A bare `download` asks for the song name or URL; anything else starts immediately.
     if (!query) return startDownloadSession(message);
-    return prepareDownload({ message, query, receivedAt });
+    // Without a running request, "cancel" is the name of a song.
+    if (query.toLowerCase() === 'cancel' && cancelDownloads(message.author.id))
+      return message.reply('Cancelling your download…');
+    // Only the first answer is awaited: a playlist takes minutes and belongs to no command timing.
+    await startDownload({ message, query, receivedAt });
   }
 };

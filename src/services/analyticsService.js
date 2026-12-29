@@ -94,7 +94,23 @@ function createEmptyAnalytics() {
       httpHead: 0,
       cleanupArchives: 0,
       cleanupBytes: 0,
-      cleanupOrphans: 0
+      cleanupOrphans: 0,
+      playlistCommands: 0,
+      batches: 0,
+      batchSuccesses: 0,
+      batchPartials: 0,
+      batchCancelled: 0,
+      batchTracks: 0,
+      batchDuplicates: 0,
+      batchLocal: 0,
+      batchAcquired: 0,
+      batchFailed: 0,
+      batchTotalMs: 0,
+      batchPlaylistMs: 0,
+      batchQueueWaitMs: 0,
+      batchAcquisitionMs: 0,
+      batchRetries: 0,
+      batchRateLimits: 0
     },
     recentEvents: []
   };
@@ -268,13 +284,15 @@ function sourceForTrack(track) {
 function recordDownloadFeatureCommand({ type }) {
   record(() => {
     increment('downloadFeature', 'commands');
-    increment('downloadFeature', type === 'url' ? 'urlCommands' : 'searchCommands');
+    const names = { url: 'urlCommands', playlist: 'playlistCommands' };
+    increment('downloadFeature', names[type] || 'searchCommands');
     addRecentEvent('download-feature-command', { type });
   });
 }
 
 // One finished preparation, successful or not. source is 'local' or 'acquired'; reason explains
-// a failure with a stable classification, never exception details.
+// a failure with a stable classification, never exception details. An archive of both kinds of
+// tracks ('mixed') counts as neither; recordDownloadBatch() has the details.
 function recordDownloadFeaturePreparation({
   success,
   source,
@@ -287,7 +305,8 @@ function recordDownloadFeaturePreparation({
     increment('downloadFeature', 'preparations');
     increment('downloadFeature', success ? 'successes' : 'failures');
     if (success) {
-      increment('downloadFeature', source === 'local' ? 'localHits' : 'newAcquisitions');
+      if (source === 'local') increment('downloadFeature', 'localHits');
+      if (source === 'acquired') increment('downloadFeature', 'newAcquisitions');
       increment('downloadFeature', 'totalPreparationMs', wholeNumber(durationMs));
       if (archiveMs != null) increment('downloadFeature', 'totalArchiveMs', wholeNumber(archiveMs));
       if (archiveSize) increment('downloadFeature', 'totalArchiveBytes', wholeNumber(archiveSize));
@@ -299,6 +318,36 @@ function recordDownloadFeaturePreparation({
       durationMs: wholeNumber(durationMs),
       ...(archiveMs != null ? { archiveMs: wholeNumber(archiveMs) } : {}),
       ...(archiveSize ? { archiveBytes: wholeNumber(archiveSize) } : {})
+    });
+  });
+}
+
+// One playlist request, successful or not, with the numbers of DownloadJob.summary().
+function recordDownloadBatch({ success, reason, source, ...numbers }) {
+  record(() => {
+    const count = (name, value) => value && increment('downloadFeature', name, wholeNumber(value));
+    increment('downloadFeature', 'batches');
+    if (success) increment('downloadFeature', 'batchSuccesses');
+    if (success && numbers.failed) increment('downloadFeature', 'batchPartials');
+    if (reason === 'cancelled') increment('downloadFeature', 'batchCancelled');
+    count('batchTracks', numbers.requested);
+    count('batchDuplicates', numbers.duplicates);
+    count('batchLocal', numbers.local);
+    count('batchAcquired', numbers.acquired);
+    count('batchFailed', numbers.failed);
+    count('batchTotalMs', numbers.totalMs);
+    count('batchPlaylistMs', numbers.playlistMs);
+    count('batchQueueWaitMs', numbers.queueWaitMs);
+    count('batchAcquisitionMs', numbers.acquisitionMs);
+    count('batchRetries', numbers.retries);
+    count('batchRateLimits', numbers.rateLimits);
+    addRecentEvent('download-batch', {
+      success,
+      ...(source ? { source } : {}),
+      ...(reason ? { reason } : {}),
+      ...Object.fromEntries(
+        Object.entries(numbers).map(([name, value]) => [name, Math.round(value * 100) / 100])
+      )
     });
   });
 }
@@ -414,6 +463,7 @@ module.exports = {
   recordPlaybackEnd,
   recordDownloadFeatureCommand,
   recordDownloadFeaturePreparation,
+  recordDownloadBatch,
   recordDownloadHttpRequest,
   recordDownloadCleanup,
   getAnalyticsSnapshot

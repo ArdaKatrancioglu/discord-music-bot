@@ -17,6 +17,11 @@ const END_OF_CENTRAL_DIRECTORY_SIGNATURE = 0x06054b50;
 // Bit 11 marks filenames as UTF-8, which every current ZIP reader understands.
 const UTF8_FLAG = 0x0800;
 const STORED = 0;
+// -rw-r--r-- in the upper half, where Unix tools look for it.
+const UNIX_REGULAR_FILE = (0o100644 << 16) >>> 0;
+const LOCAL_HEADER_BYTES = 30;
+const CENTRAL_HEADER_BYTES = 46;
+const END_OF_CENTRAL_DIRECTORY_BYTES = 22;
 // 1980-01-01, the first instant the DOS timestamp format can represent.
 const DOS_EPOCH = Date.UTC(1980, 0, 1);
 
@@ -30,33 +35,20 @@ function dosDateTime(date) {
   return { dosTime, dosDate };
 }
 
-// Filesystem-safe name that still preserves Unicode titles: only characters that would break a
-// path or a ZIP entry are removed; letters and punctuation in any script survive.
-function sanitizeArchiveName(name, { maxLength = 150 } = {}) {
-  const cleaned = String(name || '')
-    .normalize('NFC')
-    // eslint-disable-next-line no-control-regex
-    .replace(/[\u0000-\u001f\u007f]/g, '')
-    .replace(/[/\\:*?"<>|]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .replace(/^[.\s]+|[.\s]+$/g, '')
-    .slice(0, maxLength)
-    .trim();
-  return cleaned || 'track';
-}
-
 // Keeps duplicate entry names distinct inside one archive: "Song.mp3", "Song (2).mp3", ...
+// Names that only differ in case would overwrite each other on Windows and macOS.
 function uniqueEntryName(name, used) {
-  if (!used.has(name)) {
-    used.add(name);
+  const key = (value) => value.normalize('NFC').toLowerCase();
+  if (!used.has(key(name))) {
+    used.add(key(name));
     return name;
   }
   const ext = path.extname(name);
   const base = name.slice(0, name.length - ext.length) || name;
   for (let suffix = 2; ; suffix++) {
     const candidate = `${base} (${suffix})${ext}`;
-    if (!used.has(candidate)) {
-      used.add(candidate);
+    if (!used.has(key(candidate))) {
+      used.add(key(candidate));
       return candidate;
     }
   }
@@ -69,15 +61,29 @@ class ZipWriter {
     this.centralDirectory = [];
   }
 
+  // A single write may store less than it was given, for example when the disk fills up.
+  async writeAt(buffer, position) {
+    for (let done = 0; done < buffer.length; ) {
+      const { bytesWritten } = await this.handle.write(
+        buffer,
+        done,
+        buffer.length - done,
+        position + done
+      );
+      if (!bytesWritten) throw new Error('The archive could not be written completely.');
+      done += bytesWritten;
+    }
+  }
+
   async write(buffer) {
-    await this.handle.write(buffer, 0, buffer.length, this.offset);
+    await this.writeAt(buffer, this.offset);
     this.offset += buffer.length;
   }
 
   // Streams one stored file into the archive. The local header is written with placeholder CRC
   // and size fields, then patched in place with a positional write once the data has passed
   // through — one read pass, and no data descriptors, so every ZIP reader accepts the result.
-  async addEntry(entryName, sourcePath) {
+  async addEntry(entryName, sourcePath, { signal } = {}) {
     const stats = await fsp.stat(sourcePath);
     const { dosTime, dosDate } = dosDateTime(
       stats.mtime instanceof Date && !Number.isNaN(stats.mtime) ? stats.mtime : new Date()
@@ -101,20 +107,19 @@ class ZipWriter {
 
     let checksum = 0;
     let written = 0;
-    const readStream = fs.createReadStream(sourcePath, { highWaterMark: 256 * 1024 });
+    const readStream = fs.createReadStream(sourcePath, { highWaterMark: 256 * 1024, signal });
     for await (const chunk of readStream) {
       checksum = crc32(chunk, checksum >>> 0);
       written += chunk.length;
       await this.write(chunk);
     }
-    readStream.destroy();
 
     // Patch CRC-32, compressed size and uncompressed size (local header offsets 14/18/22).
     const patched = Buffer.alloc(12);
     patched.writeUInt32LE(checksum >>> 0, 0);
     patched.writeUInt32LE(written, 4);
     patched.writeUInt32LE(written, 8);
-    await this.handle.write(patched, 0, 12, localHeaderOffset + 14);
+    await this.writeAt(patched, localHeaderOffset + 14);
 
     this.centralDirectory.push({
       nameBytes,
@@ -146,7 +151,7 @@ class ZipWriter {
       record.writeUInt16LE(0, 32); // comment length
       record.writeUInt16LE(0, 34); // disk number start
       record.writeUInt16LE(0, 36); // internal attributes
-      record.writeUInt32LE(0, 38); // external attributes
+      record.writeUInt32LE(UNIX_REGULAR_FILE, 38); // without a mode, unzip creates unreadable files
       record.writeUInt32LE(entry.localHeaderOffset, 42);
       await this.write(record);
       await this.write(entry.nameBytes);
@@ -166,22 +171,35 @@ class ZipWriter {
   }
 }
 
-// Builds one ZIP archive from an array of entries. The interface accepts multiple tracks from the
-// start so future batch downloads need no change here. Entries are { name, filePath }.
-async function createArchive({ outPath, entries }) {
+// Upper bound of an archive's final size; entries are { name, size }. A name counted here can still
+// grow by the " (2)" of a duplicate.
+function estimateArchiveSize(entries) {
+  return entries.reduce(
+    (total, { name, size }) =>
+      total +
+      size +
+      LOCAL_HEADER_BYTES +
+      CENTRAL_HEADER_BYTES +
+      2 * (Buffer.byteLength(name) + 8),
+    END_OF_CENTRAL_DIRECTORY_BYTES
+  );
+}
+
+// Builds one ZIP archive. Entries are { name, filePath } and keep their order.
+async function createArchive({ outPath, entries, signal }) {
   const handle = await fsp.open(outPath, 'w');
   const writer = new ZipWriter(handle);
   try {
     const used = new Set();
     for (const entry of entries) {
-      await writer.addEntry(uniqueEntryName(entry.name, used), entry.filePath);
+      await writer.addEntry(uniqueEntryName(entry.name, used), entry.filePath, { signal });
     }
     const size = await writer.finish();
     await handle.sync().catch(() => {});
-    return { archiveSize: size, entryCount: entries.length };
+    return { archiveSize: size, entryCount: writer.centralDirectory.length };
   } finally {
     await handle.close();
   }
 }
 
-module.exports = { ZipWriter, createArchive, sanitizeArchiveName, uniqueEntryName };
+module.exports = { ZipWriter, createArchive, estimateArchiveSize, uniqueEntryName };

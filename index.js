@@ -22,6 +22,10 @@ const {
   startDownloadMaintenance,
   stopDownloadMaintenance
 } = require('./src/services/downloadHttpService');
+const {
+  cancelAllDownloads,
+  handleDownloadInteraction
+} = require('./src/services/musicDownloadService');
 const { exec } = require('child_process');
 
 const TOKEN = process.env.TOKEN;
@@ -53,6 +57,7 @@ async function shutdown(reason) {
   destroyAllConnections();
   closeEmbeddingQueue();
   closeCachedSearch();
+  cancelAllDownloads();
   stopDownloadMaintenance();
   await stopDownloadHttpServer().catch(() => {});
   closeDatabase();
@@ -93,6 +98,12 @@ client.on('messageCreate', (message) => {
 });
 
 client.on('interactionCreate', async (interaction) => {
+  try {
+    if (await handleDownloadInteraction(interaction)) return;
+  } catch (error) {
+    console.error('[Download] Interaction failed:', error);
+    return;
+  }
   if (!interaction.isButton() || !interaction.customId.startsWith(PLAYER_CUSTOM_ID_PREFIX)) return;
   const finishMeasurement = latencyMonitor.measureCommand(interaction, [
     'reply',
@@ -130,12 +141,13 @@ client.on('voiceStateUpdate', async (oldState, newState) => {
   if (downloadConfig.enabled) {
     if (!downloadConfig.publicBaseUrl) {
       console.warn(
-        '[Download Link] DOWNLOAD_PUBLIC_BASE_URL is not set; download links cannot be generated.'
+        '[Download Link] DOWNLOAD_PUBLIC_BASE_URL is missing or invalid; downloads are refused.'
       );
     }
     try {
       await startDownloadHttpServer();
-      startDownloadMaintenance();
+      // Removes what an earlier run left behind before any new archive can exist.
+      await startDownloadMaintenance();
     } catch (error) {
       console.error('[Download Link] Could not start the download service:', error.message);
     }

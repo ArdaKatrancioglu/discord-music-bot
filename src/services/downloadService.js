@@ -347,6 +347,14 @@ function isProviderLimit(error, classification) {
   return classification === 'rate-limited' || /not a bot/i.test(error?.stderrData || '');
 }
 
+// How long the provider asked to wait, as seconds or a date, or 0 when it did not say.
+function parseRetryAfter(output, now = Date.now()) {
+  const value = /retry-after['"]?\s*[:=]\s*['"]?([^'"\r\n]+)/i.exec(output || '')?.[1].trim();
+  if (!value) return 0;
+  if (/^\d+/.test(value)) return Number.parseInt(value, 10) * 1000;
+  return Math.max(0, Date.parse(value) - now) || 0;
+}
+
 async function callAttemptCallback(callback, payload) {
   if (!callback) return;
   try {
@@ -363,11 +371,35 @@ const activeDownloads = new Map();
 // reports the video's metadata before the audio transfer, and the callback returns the title for
 // the filename. When that run ends without metadata, the error has `withoutMetadata` set and the
 // video has to be looked up separately; no other strategy is tried until then.
+// `background` marks work nobody listens to yet: it stops at the first sign of a provider limit,
+// whatever USE_COOKIES says, and leaves the pause and the retry to its caller.
 async function downloadTrack(options) {
-  const { id, onMetadata } = options;
+  if (options.background) return shareDownload(options);
+  foregroundDownloads++;
+  try {
+    return await shareDownload(options);
+  } finally {
+    foregroundDownloads--;
+    for (const listener of foregroundListeners) listener();
+  }
+}
+
+// Playback downloads in progress. Background work gives way to them.
+let foregroundDownloads = 0;
+const foregroundListeners = new Set();
+const foregroundDownloadCount = () => foregroundDownloads;
+const onForegroundDownloadEnd = (listener) => foregroundListeners.add(listener);
+
+async function shareDownload(options) {
+  const { id, onMetadata, background = false } = options;
   const active = activeDownloads.get(id);
   if (!active) {
-    const run = { metadata: null, listeners: [], reportsMetadata: Boolean(onMetadata) };
+    const run = {
+      metadata: null,
+      listeners: [],
+      reportsMetadata: Boolean(onMetadata),
+      background
+    };
     const report = (metadata) => {
       const titleSan = onMetadata(metadata);
       run.metadata = metadata;
@@ -394,9 +426,11 @@ async function downloadTrack(options) {
   try {
     return await active.result;
   } catch (error) {
+    // A background run gives up earlier than playback would.
+    if (active.background && !background) return shareDownload(options);
     // This request knows the title already, so it can continue where the other one gave up.
     if (onMetadata || !error.withoutMetadata || error.providerLimit) throw error;
-    return downloadTrack(options);
+    return shareDownload(options);
   }
 }
 
@@ -408,6 +442,7 @@ async function runDownloadPlan({
   onRetry,
   onAttempt,
   onMetadata,
+  background = false,
   trace = NOOP_TRACE
 }) {
   const attempts = [];
@@ -418,6 +453,7 @@ async function runDownloadPlan({
   const plan = buildDownloadAttemptPlan({ cookiesAvailable: session.usable, accountFirst });
   let sessionRejected = false;
   let providerLimit = false;
+  let retryAfterMs = 0;
   let fallbackReason = accountFirst && !session.usable ? `cookies-${session.reason}` : null;
   let lastError = null;
   let successfulAttempt = null;
@@ -542,7 +578,8 @@ async function runDownloadPlan({
       }
 
       if (attempt.classification === 'storage') break;
-      if (accountFirst && !(useCookies && sessionRejected)) {
+      retryAfterMs = parseRetryAfter(error.stderrData);
+      if ((accountFirst || background) && !(useCookies && sessionRejected)) {
         providerLimit = isProviderLimit(error, attempt.classification);
         // Another client or account state must not be used to get around a restriction. An
         // anonymous refusal still leaves the account's own access to the video.
@@ -590,6 +627,7 @@ async function runDownloadPlan({
       stderrData: diagnostic || 'Downloaded file not found after yt-dlp reported success.',
       stdoutData: redact(lastError?.stdoutData),
       providerLimit,
+      retryAfterMs,
       withoutMetadata: !titleKnown,
       attempts,
       attemptHistory
@@ -620,5 +658,8 @@ module.exports = {
   recoveryStrategiesFor,
   summarizeAttempt,
   runYtDlpDownload,
+  parseRetryAfter,
+  foregroundDownloadCount,
+  onForegroundDownloadEnd,
   downloadTrack
 };

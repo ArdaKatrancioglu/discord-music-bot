@@ -62,13 +62,7 @@ module.exports = {
       '',
       `Download pipelines: ${downloads.successes}/${downloads.pipelines} success (${percentage(downloads.successes, downloads.pipelines)}), avg ${average(downloads.totalDurationMs, downloads.pipelines)}`,
       `Fallback successes: ${downloads.fallbackSuccesses} · cookie fallbacks: ${downloads.cookieFallbacks}`,
-      `Successfully downloaded: ${bytes(downloadedBytes)}`,
-      '',
-      `Music download feature: ${feature.commands} commands · ${feature.successes}/${feature.preparations} archives prepared (${percentage(feature.successes, feature.preparations)})`,
-      `  local library hits: ${feature.localHits} · newly acquired: ${feature.newAcquisitions}`,
-      `  archive time avg: ${average(feature.totalArchiveMs, feature.successes)} · bytes: ${bytes(feature.totalArchiveBytes)}`,
-      `  links: ${feature.httpAccepted} accepted · ${feature.httpExpired} expired · ${feature.httpRateLimited} rate-limited · ${feature.httpPreview + feature.httpHead} preview/HEAD ignored`,
-      `  cleanup: ${feature.cleanupArchives} archives · ${bytes(feature.cleanupBytes)} removed · ${feature.cleanupOrphans} orphans`
+      `Successfully downloaded: ${bytes(downloadedBytes)}`
     ];
 
     for (const [mode, label] of [
@@ -104,6 +98,25 @@ module.exports = {
         })
       )
       .setFooter({ text: 'P90 needs 10 samples; P99 needs 100. Metrics are memory-only.' });
-    return message.reply({ content: lines.join('\n').slice(0, 1950), embeds: [latency] });
+    const archives = new EmbedBuilder()
+      .setColor(0x5865f2)
+      .setTitle('Music downloads')
+      .setDescription(
+        [
+          `Archives: ${feature.successes}/${feature.preparations} prepared (${percentage(feature.successes, feature.preparations)}) · ${bytes(feature.totalArchiveBytes)}`,
+          `Sources: ${feature.localHits} library · ${feature.newAcquisitions} newly acquired`,
+          `Average preparation: ${average(feature.totalPreparationMs, feature.successes)} · archive ${average(feature.totalArchiveMs, feature.successes)}`,
+          `Links: ${feature.httpAccepted} accepted · ${feature.httpExpired} expired · ${feature.httpRateLimited} rate-limited · ${feature.httpPreview + feature.httpHead} preview/HEAD`,
+          `Cleanup: ${feature.cleanupArchives} archives · ${bytes(feature.cleanupBytes)} · ${feature.cleanupOrphans} orphans`,
+          `Playlists: ${feature.batchSuccesses}/${feature.batches} prepared · ${feature.batchPartials} partial · ${feature.batchCancelled} cancelled`,
+          `Playlist tracks: ${feature.batchTracks} requested · ${feature.batchDuplicates} duplicates · ${feature.batchLocal} library · ${feature.batchAcquired} acquired · ${feature.batchFailed} failed`,
+          `Playlist timing: listing ${average(feature.batchPlaylistMs, feature.batches)} · queue wait ${average(feature.batchQueueWaitMs, feature.batchAcquired + feature.batchFailed)}/track · acquisition ${average(feature.batchAcquisitionMs, feature.batchAcquired + feature.batchFailed)}/track`,
+          `Provider: ${feature.batchRateLimits} rate limits · ${feature.batchRetries} retries`
+        ].join('\n')
+      );
+    return message.reply({
+      content: lines.join('\n').slice(0, 1950),
+      embeds: [latency, archives]
+    });
   }
 };
