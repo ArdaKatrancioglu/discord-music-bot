@@ -15,6 +15,7 @@ const loopQueueCommand = require('./actions/loopQueueCommand');
 const autoplayCommand = require('./actions/autoplayCommand');
 const lyricsCommand = require('./actions/lyricsCommand');
 const statsCommand = require('./actions/statsCommand');
+const downloadCommand = require('./actions/downloadCommand');
 
 module.exports = [
   {
@@ -89,5 +90,13 @@ module.exports = [
   {
     matches: (content) => content.startsWith('l'),
     handler: loopCommand
+  },
+  {
+    matches: (content) =>
+      content === 'download' ||
+      content === '!download' ||
+      content.startsWith('download ') ||
+      content.startsWith('!download '),
+    handler: downloadCommand
   }
 ];

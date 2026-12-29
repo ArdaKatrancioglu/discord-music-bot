@@ -173,6 +173,41 @@ const MIGRATIONS = [
   CREATE TRIGGER track_embeddings_changed AFTER UPDATE OF embedding ON track_embeddings BEGIN
     DELETE FROM track_clusters WHERE track_id = NEW.track_id;
   END;
+  `,
+  `
+  -- Music download feature. One row per download request; the raw download token is never
+  -- stored, only its SHA-256 hash, so a database leak cannot hand out archives. The request
+  -- limit is global per token and counted atomically in accepted_requests. Tracks are linked
+  -- through a normalized table so future batch downloads need no schema change; a track removed
+  -- from the library leaves the request (and its archive) intact.
+  CREATE TABLE download_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    -- Correlation id shared with the request's perf logs and analytics events.
+    trace_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    username TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL CHECK (status IN ('preparing', 'ready', 'failed', 'expired')),
+    -- Basename inside the download directory, never a path; the user-facing filename may differ.
+    archive_path TEXT,
+    archive_filename TEXT,
+    archive_size INTEGER,
+    created_at TEXT NOT NULL,
+    ready_at TEXT,
+    -- The expiry timer starts here, not at creation.
+    expires_at TEXT,
+    accepted_requests INTEGER NOT NULL DEFAULT 0,
+    max_requests INTEGER NOT NULL
+  );
+  CREATE INDEX download_requests_expiry ON download_requests(status, expires_at);
+
+  CREATE TABLE download_request_tracks (
+    request_id INTEGER NOT NULL REFERENCES download_requests(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    track_id INTEGER REFERENCES tracks(id) ON DELETE SET NULL,
+    PRIMARY KEY (request_id, position)
+  ) WITHOUT ROWID;
+  CREATE INDEX download_request_tracks_track ON download_request_tracks(track_id);
   `
 ];
 

@@ -2,6 +2,8 @@ node_modules
 npm-debug.log
 .git
 .gitignore
+# Local development stubs for yt-dlp/ffmpeg; the image must never shadow the real binaries.
+bin
 downloadedMusic
 data
 .DS_Store

@@ -38,6 +38,7 @@ module.exports = {
     const totals = data.totals;
     const metadata = data.metadata;
     const downloads = data.downloads;
+    const feature = data.downloadFeature;
     const downloadedBytes = Object.values(downloads.attempts)
       .flatMap((strategies) => Object.values(strategies))
       .reduce((total, counter) => total + counter.totalBytes, 0);
@@ -61,7 +62,13 @@ module.exports = {
       '',
       `Download pipelines: ${downloads.successes}/${downloads.pipelines} success (${percentage(downloads.successes, downloads.pipelines)}), avg ${average(downloads.totalDurationMs, downloads.pipelines)}`,
       `Fallback successes: ${downloads.fallbackSuccesses} · cookie fallbacks: ${downloads.cookieFallbacks}`,
-      `Successfully downloaded: ${bytes(downloadedBytes)}`
+      `Successfully downloaded: ${bytes(downloadedBytes)}`,
+      '',
+      `Music download feature: ${feature.commands} commands · ${feature.successes}/${feature.preparations} archives prepared (${percentage(feature.successes, feature.preparations)})`,
+      `  local library hits: ${feature.localHits} · newly acquired: ${feature.newAcquisitions}`,
+      `  archive time avg: ${average(feature.totalArchiveMs, feature.successes)} · bytes: ${bytes(feature.totalArchiveBytes)}`,
+      `  links: ${feature.httpAccepted} accepted · ${feature.httpExpired} expired · ${feature.httpRateLimited} rate-limited · ${feature.httpPreview + feature.httpHead} preview/HEAD ignored`,
+      `  cleanup: ${feature.cleanupArchives} archives · ${bytes(feature.cleanupBytes)} removed · ${feature.cleanupOrphans} orphans`
     ];
 
     for (const [mode, label] of [

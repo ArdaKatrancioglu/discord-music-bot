@@ -15,6 +15,13 @@ const { initializeCachedSearch, closeCachedSearch } = require('./src/services/ca
 const { closeEmbeddingQueue } = require('./src/services/embeddingService');
 const { closeDatabase } = require('./src/database/store');
 const { latencyMonitor } = require('./src/services/latencyService');
+const { config: downloadConfig } = require('./src/core/downloadConfig');
+const {
+  startDownloadHttpServer,
+  stopDownloadHttpServer,
+  startDownloadMaintenance,
+  stopDownloadMaintenance
+} = require('./src/services/downloadHttpService');
 const { exec } = require('child_process');
 
 const TOKEN = process.env.TOKEN;
@@ -39,13 +46,15 @@ function stopBgutilContainer() {
 }
 
 // One handler per signal: process.exit() would prevent any later handler from running.
-function shutdown(reason) {
+async function shutdown(reason) {
   console.log(reason);
   latencyMonitor.stop();
   // Records the final playback statistics, so it must run before the database closes.
   destroyAllConnections();
   closeEmbeddingQueue();
   closeCachedSearch();
+  stopDownloadMaintenance();
+  await stopDownloadHttpServer().catch(() => {});
   closeDatabase();
   stopBgutilContainer();
   process.exit(0);
@@ -118,5 +127,18 @@ client.on('voiceStateUpdate', async (oldState, newState) => {
   initializeCachedSearch(listAllCachedTracksUnique()).catch((error) => {
     console.warn('[Lexical Search] Startup indexing failed:', error.message);
   });
+  if (downloadConfig.enabled) {
+    if (!downloadConfig.publicBaseUrl) {
+      console.warn(
+        '[Download Link] DOWNLOAD_PUBLIC_BASE_URL is not set; download links cannot be generated.'
+      );
+    }
+    try {
+      await startDownloadHttpServer();
+      startDownloadMaintenance();
+    } catch (error) {
+      console.error('[Download Link] Could not start the download service:', error.message);
+    }
+  }
   client.login(TOKEN);
 })();

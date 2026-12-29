@@ -73,6 +73,29 @@ function createEmptyAnalytics() {
         withCookies: {}
       }
     },
+    // Music download feature (ZIP links). Kept apart from the acquisition "downloads" scope and
+    // from every playback counter, so neither pollutes the other.
+    downloadFeature: {
+      commands: 0,
+      searchCommands: 0,
+      urlCommands: 0,
+      preparations: 0,
+      successes: 0,
+      failures: 0,
+      localHits: 0,
+      newAcquisitions: 0,
+      totalPreparationMs: 0,
+      totalArchiveMs: 0,
+      totalArchiveBytes: 0,
+      httpAccepted: 0,
+      httpExpired: 0,
+      httpRateLimited: 0,
+      httpPreview: 0,
+      httpHead: 0,
+      cleanupArchives: 0,
+      cleanupBytes: 0,
+      cleanupOrphans: 0
+    },
     recentEvents: []
   };
 }
@@ -239,6 +262,71 @@ function sourceForTrack(track) {
   return track?.source || (track?.filePath ? 'library' : 'unknown');
 }
 
+// --- Music download feature analytics -------------------------------------------------------
+// Download events never touch playback counters. Raw tokens are never recorded anywhere.
+
+function recordDownloadFeatureCommand({ type }) {
+  record(() => {
+    increment('downloadFeature', 'commands');
+    increment('downloadFeature', type === 'url' ? 'urlCommands' : 'searchCommands');
+    addRecentEvent('download-feature-command', { type });
+  });
+}
+
+// One finished preparation, successful or not. source is 'local' or 'acquired'; reason explains
+// a failure with a stable classification, never exception details.
+function recordDownloadFeaturePreparation({
+  success,
+  source,
+  durationMs,
+  archiveMs,
+  archiveSize,
+  reason
+}) {
+  record(() => {
+    increment('downloadFeature', 'preparations');
+    increment('downloadFeature', success ? 'successes' : 'failures');
+    if (success) {
+      increment('downloadFeature', source === 'local' ? 'localHits' : 'newAcquisitions');
+      increment('downloadFeature', 'totalPreparationMs', wholeNumber(durationMs));
+      if (archiveMs != null) increment('downloadFeature', 'totalArchiveMs', wholeNumber(archiveMs));
+      if (archiveSize) increment('downloadFeature', 'totalArchiveBytes', wholeNumber(archiveSize));
+    }
+    addRecentEvent('download-feature-preparation', {
+      success,
+      ...(source ? { source } : {}),
+      ...(reason ? { reason } : {}),
+      durationMs: wholeNumber(durationMs),
+      ...(archiveMs != null ? { archiveMs: wholeNumber(archiveMs) } : {}),
+      ...(archiveSize ? { archiveBytes: wholeNumber(archiveSize) } : {})
+    });
+  });
+}
+
+const DOWNLOAD_HTTP_STATUSES = {
+  accepted: 'httpAccepted',
+  expired: 'httpExpired',
+  'rate-limited': 'httpRateLimited',
+  preview: 'httpPreview',
+  head: 'httpHead'
+};
+
+// Counters only: HTTP traffic can be frequent, and recentEvents is reserved for low-volume
+// command lifecycle events.
+function recordDownloadHttpRequest({ status }) {
+  const name = DOWNLOAD_HTTP_STATUSES[status];
+  if (!name) return;
+  record(() => increment('downloadFeature', name));
+}
+
+function recordDownloadCleanup({ archives, bytes, orphans }) {
+  record(() => {
+    if (archives) increment('downloadFeature', 'cleanupArchives', wholeNumber(archives));
+    if (bytes) increment('downloadFeature', 'cleanupBytes', wholeNumber(bytes));
+    if (orphans) increment('downloadFeature', 'cleanupOrphans', wholeNumber(orphans));
+  });
+}
+
 function recordPlaybackStart(session, track) {
   record(() => {
     increment('totals', 'tracksStarted');
@@ -324,5 +412,9 @@ module.exports = {
   recordDownloadPipeline,
   recordPlaybackStart,
   recordPlaybackEnd,
+  recordDownloadFeatureCommand,
+  recordDownloadFeaturePreparation,
+  recordDownloadHttpRequest,
+  recordDownloadCleanup,
   getAnalyticsSnapshot
 };

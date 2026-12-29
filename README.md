@@ -40,6 +40,12 @@ It allows users to play, queue, pause, skip, and cache YouTube audio directly in
   - `l` toggles LRCLIB lyrics for the current server session; a song without lyrics just shows none
   - Lyrics start at the current playback position and stay synchronized through pause/resume
 
+- **Downloadable ZIP links**
+  - `download <song name or URL>` packs a track into a ZIP and replies with a short-lived HTTPS link
+  - The library is searched first; a track that is missing is acquired with the normal pipeline
+  - Tokens are stored only as SHA-256 hashes, every token has a global request limit, and link
+    previews, HEAD requests and Range requests never bypass it
+
 - **Voice channel integration**
   - Automatically connects and stays synced with the voice channel
   - Supports DM binding (`!bind`, `!unbind`, `!use <guildId> <channelId>`)
@@ -141,6 +147,7 @@ The project directory structure should be:
 project/
 ├── data/                            # Persistent bot data (Docker bind mount)
 │   ├── bot.sqlite                   # Library, lyrics, metadata lookup cache and statistics
+│   ├── downloads/                   # Temporary ZIP archives for download links (auto-cleaned)
 │   ├── music/                       # Audio/video media and resumable downloads
 │   └── cache/
 │       └── search.sqlite            # Rebuildable SQLite FTS5 search index
@@ -184,6 +191,8 @@ project/
 | `!cache`                     | Play similar songs from the library endlessly    |
 | `!cache off`                 | Stop after the current song and the queue        |
 | `l`                          | Toggle synchronized lyrics                       |
+| `download`                   | Ask for a song name or URL, then prepare a ZIP   |
+| `download <query>`           | Prepare a ZIP link for a song name or URL        |
 | `!stats` / `stats`           | Show pipeline and playback analytics             |
 
 ## Technical Notes
@@ -424,6 +433,106 @@ To go back to an older version of the bot, restore the backup: it refuses a newe
 
 Essentia is licensed under AGPL-3.0. Its models are available under CC BY-NC-SA 4.0, for
 non-commercial use. The image downloads both; neither is part of this repository.
+
+## Music downloads
+
+`download` (or `!download`) turns a song into a ZIP archive that can be fetched over HTTPS. It
+never touches playback: no voice connection, no queue, no player.
+
+- `download <song name or YouTube URL>` prepares the archive immediately.
+- `download` on its own asks for a song name or URL. The next message of the same user is consumed
+  by the download session before any command router sees it, so a song name can never accidentally
+  trigger a playback command. `cancel` aborts, and the prompt expires after
+  `DOWNLOAD_SESSION_TIMEOUT_SECONDS`.
+
+### How it works
+
+1. The query is resolved against the local library first: the lexical/FTS5 search for a name, the
+   video ID for a link. Only when the library cannot provide the audio does the bot acquire the
+   track with the same pipeline as `!play` (including `USE_COOKIES` behaviour), and the result is
+   persisted to the library like any other download.
+2. The audio is packed into a ZIP in STORE mode: existing audio files are already compressed, so
+   there is no compression pass and memory stays flat regardless of archive size. The archive is
+   written into a parts folder and moved into place only when complete, so a crash never leaves a
+   half archive that looks finished.
+3. The bot replies with an embed and a **Download ZIP** button pointing at
+   `<DOWNLOAD_PUBLIC_BASE_URL>/download/<token>`.
+
+Playlists are not supported yet; a playlist link is refused with a clear message.
+
+### Security model
+
+- The token is 32 random bytes, base64url. Only its SHA-256 hash reaches the database, so a leaked
+  database cannot hand out archives, and the raw token is never logged or recorded in analytics.
+- Every token accepts `DOWNLOAD_MAX_REQUESTS_PER_TOKEN` downloads **in total**, counted by one
+  atomic SQLite update shared by all clients. The counter only moves for accepted requests, so
+  concurrent requests cannot both take the last slot.
+- HEAD requests and link-preview bots (Discord, Twitter, WhatsApp, Slack, search engines, …) never
+  consume a request and never receive the archive body; they only prove the link resolves.
+- Range requests are answered with the full body as `200`: a resumed or interrupted transfer always
+  counts exactly once and can never be used to fetch extra copies.
+- Unknown or malformed tokens get `404`; expired links get `410`; exhausted tokens get `429`.
+- Stored archive paths are always plain basenames inside the download directory. Traversal, absolute
+  paths and symlinks are refused, both for serving and for deletion.
+- Archives stream from disk straight to the client; nothing is buffered in memory. Responses carry
+  `Cache-Control: private, no-store` and `X-Content-Type-Options: nosniff`.
+- A maintenance pass removes expired, exhausted, failed and stale (`preparing` too long) archives,
+  plus orphan files left by crashed runs once they are older than two hours. An archive is never
+  removed while an HTTP transfer is active for it.
+- New archives are refused while the download directory holds more than `DOWNLOAD_MAX_STORAGE_BYTES`.
+
+### Configuration
+
+All variables are optional and read once at startup. The feature is enabled by default, but without
+`DOWNLOAD_PUBLIC_BASE_URL` no links can be generated.
+
+| Variable | Default | Purpose |
+| :-- | :-- | :-- |
+| `DOWNLOAD_ENABLED` | `true` | `false` turns the command and the HTTP server off. |
+| `DOWNLOAD_PUBLIC_BASE_URL` | empty | HTTPS address of the reverse proxy, e.g. `https://music.example.com`. |
+| `DOWNLOAD_HTTP_PORT` | `8097` | Internal HTTP port of the archive server. |
+| `DOWNLOAD_TOKEN_TTL_SECONDS` | `600` | Link lifetime from readiness (minimum 30). |
+| `DOWNLOAD_MAX_REQUESTS_PER_TOKEN` | `5` | Downloads accepted per token (minimum 1). |
+| `DOWNLOAD_DIR` | `<data dir>/downloads` | Where temporary archives live. |
+| `DOWNLOAD_CLEANUP_INTERVAL_MS` | `60000` | Maintenance pass interval (minimum 5000). |
+| `DOWNLOAD_ARCHIVE_CONCURRENCY` | `2` | ZIP archives built at the same time. |
+| `DOWNLOAD_MAX_STORAGE_BYTES` | 2 GiB | Refuse new archives above this temporary usage. |
+| `DOWNLOAD_SESSION_TIMEOUT_SECONDS` | `60` | Lifetime of the interactive prompt (minimum 10). |
+
+`!stats` reports the feature separately from playback: preparations, local hits vs new acquisitions,
+archive time and bytes, link outcomes, and cleanup totals.
+
+### Deployment
+
+The bot serves the archives on an internal HTTP port and never opens a public port itself. HTTPS is
+terminated by a reverse proxy on the same host; the token in the URL is the only credential.
+
+With Docker Compose the internal port is published on loopback only, so the host — and the reverse
+proxy running on it — can reach it:
+
+```yaml
+ports:
+  # Internal HTTP server for download links. Bound to loopback so only the host (and the
+  # Nginx reverse proxy running on it) can reach it; no public port is exposed.
+  - '127.0.0.1:${DOWNLOAD_HTTP_PORT:-8097}:${DOWNLOAD_HTTP_PORT:-8097}'
+```
+
+To put links behind HTTPS with Nginx:
+
+1. Copy `docker/nginx-download.conf` to `/etc/nginx/sites-available/music-download.conf`.
+2. Replace `music.example.com` and the certificate paths with your own domain and certificates.
+3. `ln -s /etc/nginx/sites-available/music-download.conf /etc/nginx/sites-enabled/`
+4. `nginx -t && systemctl reload nginx`
+5. Set `DOWNLOAD_PUBLIC_BASE_URL=https://music.example.com` in the bot's `.env` and restart it.
+
+If an HTTPS server block for the bot already exists, merge the `location /download/` block from the
+sample config into it instead of adding a second server block. The proxy must not buffer responses
+(the sample sets `proxy_buffering off`), because archives stream from disk and buffering would put
+archive contents into temporary files. Do not rewrite the bot's response headers.
+
+Archives live in `data/downloads/` inside the bind-mounted data directory, so they survive restarts
+and are cleaned automatically; nothing needs to be pruned by hand. Downloads use the same acquisition
+pipeline as playback and are subject to the same copyright rules as everything else in this bot.
 
 ## Legal Notice
 

@@ -1,6 +1,7 @@
 const routes = require('./registry');
 
 const { latencyMonitor } = require('../services/latencyService');
+const { tryHandleDownloadFollowUp } = require('../services/downloadCommandService');
 
 async function handleMessage(client, message) {
   const startedAt = latencyMonitor.now();
@@ -8,6 +9,10 @@ async function handleMessage(client, message) {
   try {
     if (message.author.bot) return;
     const content = message.content.trim();
+
+    // A pending interactive download consumes the next message of its owner before any command
+    // router can misread a song name as a playback command.
+    if (await tryHandleDownloadFollowUp(message)) return;
 
     const route = routes.find((r) => r.matches(content));
     if (!route) return;
