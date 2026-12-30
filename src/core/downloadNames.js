@@ -1,5 +1,4 @@
 // User-facing names of downloaded files. Internal archive paths never depend on them.
-const path = require('path');
 const { cleanText, getTrackTitle } = require('../utils/titleUtils');
 const { normalizeText } = require('./searchText');
 
@@ -74,8 +73,9 @@ function trackFileName(track) {
   return sanitizeFileName(safeArtist ? `${safeArtist}${separator}${safeTitle}` : safeTitle);
 }
 
+// Archives contain MP3 files only, whatever format the library has.
 function trackEntryName(track) {
-  return `${trackFileName(track)}${path.extname(track.filePath || '').toLowerCase()}`;
+  return `${trackFileName(track)}.mp3`;
 }
 
 // Named after what the archive really contains, not after what was requested.

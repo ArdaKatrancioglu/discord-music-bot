@@ -1,12 +1,13 @@
 // Runs the real download feature, from a Discord message to the bytes of the ZIP, for tests and
-// the benchmark. Only the outside world is replaced: Discord, the yt-dlp process and YouTube
-// Music. Load it after scripts/test-env.js, which provides a disposable library, and set
+// the benchmark. Only the outside world is replaced: Discord, the yt-dlp and ffmpeg processes and
+// YouTube Music. Load it after scripts/test-env.js, which provides a disposable library, and set
 // environment variables before. It lives here because node --test runs every file below test/.
 const childProcess = require('node:child_process');
 const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
+const { PassThrough } = require('node:stream');
 const zlib = require('node:zlib');
 
 process.env.DOWNLOAD_PUBLIC_BASE_URL ??= 'https://music.example.com';
@@ -62,7 +63,33 @@ function audioOf(id, size = 4096) {
   return Buffer.alloc(size, `audio of ${id};`);
 }
 
-childProcess.spawn = (_binary, args) => {
+// The audio here is not real, so "converting" it to MP3 keeps the bytes. The reported length fits
+// their number at the bitrate of the real conversion.
+function fakeFfmpeg(args) {
+  const input = args[args.indexOf('-i') + 1];
+  const proc = Object.assign(new EventEmitter(), {
+    stdout: new PassThrough(),
+    stderr: new EventEmitter(),
+    kill() {}
+  });
+  if (args.at(-1) === 'pipe:1') {
+    fs.createReadStream(input).pipe(proc.stdout);
+    proc.stdout.on('end', () => proc.emit('close', 0));
+  } else
+    setImmediate(() => {
+      const seconds = fs.statSync(input).size / 24_000;
+      const clock = [seconds / 3600, (seconds / 60) % 60].map((n) =>
+        String(Math.floor(n)).padStart(2, '0')
+      );
+      const rest = (seconds % 60).toFixed(2).padStart(5, '0');
+      proc.stderr.emit('data', `Duration: ${clock.join(':')}:${rest}\nStream #0:0: Audio: opus`);
+      proc.emit('close', 1);
+    });
+  return proc;
+}
+
+childProcess.spawn = (binary, args) => {
+  if (/ffmpeg(?:\.exe)?$/i.test(binary)) return fakeFfmpeg(args);
   const kind = args.includes('--flat-playlist')
     ? 'playlist'
     : args.includes('--dump-json')

@@ -1,8 +1,8 @@
 // Streaming ZIP archive generation for the music download feature.
 //
-// Existing audio files are already compressed, so archives use ZIP STORE mode (method 0): no
-// compression pass, no transcoding, minimal CPU. The container is written through a file handle
-// while the audio streams from disk in chunks, so memory stays flat regardless of archive size
+// Audio is already compressed, so archives use ZIP STORE mode (method 0) without a compression
+// pass. The container is written through a file handle while the audio streams in chunks, from
+// disk or from a converter, so memory stays flat regardless of archive size
 // and the event loop is never blocked by the work.
 //
 // Node 22 provides zlib.crc32, so no third-party archive dependency is needed.
@@ -80,10 +80,10 @@ class ZipWriter {
     this.offset += buffer.length;
   }
 
-  // Streams one stored file into the archive. The local header is written with placeholder CRC
+  // Streams one stored file into the archive, or what `read` makes of it. The local header is written with placeholder CRC
   // and size fields, then patched in place with a positional write once the data has passed
   // through — one read pass, and no data descriptors, so every ZIP reader accepts the result.
-  async addEntry(entryName, sourcePath, { signal } = {}) {
+  async addEntry(entryName, sourcePath, { signal, read, maxBytes = Infinity } = {}) {
     const stats = await fsp.stat(sourcePath);
     const { dosTime, dosDate } = dosDateTime(
       stats.mtime instanceof Date && !Number.isNaN(stats.mtime) ? stats.mtime : new Date()
@@ -107,8 +107,12 @@ class ZipWriter {
 
     let checksum = 0;
     let written = 0;
-    const readStream = fs.createReadStream(sourcePath, { highWaterMark: 256 * 1024, signal });
-    for await (const chunk of readStream) {
+    const chunks = read
+      ? read({ signal })
+      : fs.createReadStream(sourcePath, { highWaterMark: 256 * 1024, signal });
+    for await (const chunk of chunks) {
+      if (this.offset + chunk.length > maxBytes)
+        throw new Error('The archive is larger than expected.');
       checksum = crc32(chunk, checksum >>> 0);
       written += chunk.length;
       await this.write(chunk);
@@ -185,14 +189,19 @@ function estimateArchiveSize(entries) {
   );
 }
 
-// Builds one ZIP archive. Entries are { name, filePath } and keep their order.
-async function createArchive({ outPath, entries, signal }) {
+// Builds one ZIP archive. Entries are { name, filePath, read? } and keep their order; `read`
+// returns the chunks to store when they are not the file itself. Fails beyond `maxBytes`.
+async function createArchive({ outPath, entries, signal, maxBytes }) {
   const handle = await fsp.open(outPath, 'w');
   const writer = new ZipWriter(handle);
   try {
     const used = new Set();
     for (const entry of entries) {
-      await writer.addEntry(uniqueEntryName(entry.name, used), entry.filePath, { signal });
+      await writer.addEntry(uniqueEntryName(entry.name, used), entry.filePath, {
+        signal,
+        read: entry.read,
+        maxBytes
+      });
     }
     const size = await writer.finish();
     await handle.sync().catch(() => {});

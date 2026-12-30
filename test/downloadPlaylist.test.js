@@ -104,8 +104,7 @@ for (const count of [10, 30, 100]) {
     assert.equal(entries.length, count);
     for (const [index, id] of ids.entries()) {
       const artist = index < local ? 'Library Artist' : 'New Artist';
-      const ext = index < local ? 'opus' : 'webm';
-      assert.match(entries[index].name, new RegExp(`^${artist} - .* Track ${index}\\.${ext}$`));
+      assert.match(entries[index].name, new RegExp(`^${artist} - .* Track ${index}\\.mp3$`));
       assert.deepEqual(entries[index].data, harness.audioOf(id));
     }
     assert.equal(downloads().length, count - local, 'library tracks are not requested');
@@ -149,7 +148,7 @@ test('duplicates are packed once, and equal names do not overwrite each other', 
   assert.equal(result.fields.Tracks, '3');
   assert.equal(downloads().length, 3);
   const names = (await entriesOf(result)).map(({ name }) => name);
-  assert.equal(names[2], names[1].replace('.webm', ' (2).webm'));
+  assert.equal(names[2], names[1].replace('.mp3', ' (2).mp3'));
   assert.equal(lastBatch().duplicates, 2);
   assert.equal(lastBatch().requested, 5);
 });

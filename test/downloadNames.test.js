@@ -19,7 +19,7 @@ test('tracks are named artist - title, or by title alone without an artist', () 
   assert.equal(trackFileName({}), 'Unknown track');
   assert.equal(
     trackEntryName({ artist: 'INNA', title: 'Heaven', filePath: '/music/id_x.WEBM' }),
-    'INNA - Heaven.webm'
+    'INNA - Heaven.mp3'
   );
 });
 

@@ -1,5 +1,5 @@
 // Single-track downloads from the Discord message to the bytes of the ZIP. Only Discord, the
-// yt-dlp process and YouTube Music are replaced (see scripts/download-harness.js).
+// yt-dlp and ffmpeg processes and YouTube Music are replaced (see scripts/download-harness.js).
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -71,8 +71,8 @@ test('a library song: embed, archive name, entry name and audio, with PERF_LOGGI
   assert.equal(headerName(response), result.fields.Filename);
   const [entry, ...others] = readZip(response.body);
   assert.equal(others.length, 0);
-  assert.equal(entry.name, 'INNA - Heaven.webm');
-  assert.deepEqual(entry.data, harness.audioOf('heavenheave', 300_000), 'the original audio');
+  assert.equal(entry.name, 'INNA - Heaven.mp3');
+  assert.deepEqual(entry.data, harness.audioOf('heavenheave', 300_000), 'all of the audio');
   assert.equal(entry.method, 0);
   assert.equal(entry.mode, 0o100644, 'readable after unzip on Linux and macOS');
   assert.equal(runs.length, 0, 'nothing was requested from the provider');
@@ -103,7 +103,7 @@ test('a song name found on YouTube Music is acquired, stored once and then reuse
   assert.equal(first.fields.Source, 'Newly Acquired');
   assert.equal(first.fields.Filename, 'Artist - New Song.zip');
   const [entry] = readZip((await request(first.path)).body);
-  assert.equal(entry.name, 'Artist - New Song.webm');
+  assert.equal(entry.name, 'Artist - New Song.mp3');
   assert.deepEqual(entry.data, harness.audioOf('newsongnew1'));
   assert.equal(downloads().length, 1);
 
@@ -134,7 +134,7 @@ test('without a YouTube Music match, or without its audio, the regular upload is
   const result = await user.result();
   assert.equal(result.description, '**Obscure Upload**', 'no invented artist');
   assert.equal(result.fields.Filename, 'Obscure Upload.zip');
-  assert.equal(readZip((await request(result.path)).body)[0].name, 'Obscure Upload.webm');
+  assert.equal(readZip((await request(result.path)).body)[0].name, 'Obscure Upload.mp3');
 
   songs.set('blocked song', song('blockedsong', 'Blocked', 'Band'));
   searches.set('blocked song', 'openupload1');
@@ -160,7 +160,7 @@ test('a link is acquired in one yt-dlp run with canonical metadata when there is
   await user.say('!download https://www.youtube.com/watch?v=linkedvide1');
   const result = await user.result();
   assert.equal(result.fields.Filename, 'INNA - Up.zip');
-  assert.equal(readZip((await request(result.path)).body)[0].name, 'INNA - Up.m4a');
+  assert.equal(readZip((await request(result.path)).body)[0].name, 'INNA - Up.mp3');
   assert.deepEqual(runs.map(({ kind }) => kind), ['download']);
 });
 

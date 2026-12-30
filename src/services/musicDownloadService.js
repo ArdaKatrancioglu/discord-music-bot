@@ -4,6 +4,7 @@
 // This service never touches playback: no voice connection, no queue, no player. Tracks come from
 // trackAcquisitionService, whatever kind of request they belong to.
 const fsp = require('fs').promises;
+const path = require('path');
 const { performance } = require('perf_hooks');
 const { randomBytes } = require('crypto');
 const { config } = require('../core/downloadConfig');
@@ -38,6 +39,7 @@ const {
   releaseStorage,
   reserveStorage
 } = require('./downloadStorage');
+const { audioDuration, mp3Chunks, mp3Size } = require('./mp3Service');
 const { createTrace } = require('./perfService');
 const {
   DownloadError,
@@ -87,6 +89,7 @@ class DownloadJob {
       archiveMs: 0,
       archiveBytes: 0
     };
+    this.entries = new Map(); // Audio file -> archive entry, see archiveEntry().
     this.runs = 0;
     this.firstStart = null;
     this.lastEnd = null;
@@ -268,10 +271,10 @@ async function collectPlaylist(job, playlistUrl) {
     stop.abort();
   };
   const accept = async (index, result) => {
+    // Not `bytes += await …`, which loses a size when two tracks finish together.
+    const { size } = await archiveEntry(job, result.track);
     found[index] = result;
     metrics[result.source]++;
-    // Not `bytes += await …`, which loses a size when two tracks finish together.
-    const size = await audioFileSize(result.track.filePath);
     bytes += size;
     if (bytes > config.maxArchiveBytes) abandon(archiveTooLarge());
   };
@@ -288,7 +291,8 @@ async function collectPlaylist(job, playlistUrl) {
   for (const [index, entry] of unique.entries()) {
     job.throwIfCancelled();
     const track = await findLocalById(entry.id);
-    if (track) await accept(index, { track, source: 'local' });
+    if (track)
+      await accept(index, { track, source: 'local' }).catch((error) => reject(entry, error));
     else if (UNAVAILABLE_ENTRY.test(entry.title)) reject(entry, failure('source-unavailable'));
     else missing.push([index, entry]);
     if (fatal) throw fatal;
@@ -299,10 +303,8 @@ async function collectPlaylist(job, playlistUrl) {
   const signal = AbortSignal.any([job.signal, stop.signal]);
   const queued = missing.map(([index, entry]) =>
     acquireTrack(entry.id, { ...job.schedule(entry.id), signal })
-      .then(
-        (result) => accept(index, result),
-        (error) => reject(entry, error)
-      )
+      .then((result) => accept(index, result))
+      .catch((error) => reject(entry, error))
       .then(() => report())
   );
   for (const acquisition of queued) await acquisition;
@@ -344,16 +346,30 @@ function archiveTooLarge() {
   );
 }
 
+// What the archive stores for a track: { name, filePath, size, read? }. The size is an upper bound
+// when the audio still has to be converted, which happens while the archive is written.
+async function archiveEntry(job, track) {
+  const { filePath } = track;
+  const known = job.entries.get(filePath);
+  if (known) return known;
+  const entry = { name: trackEntryName(track), filePath, size: await audioFileSize(filePath) };
+  if (!entry.size) throw failure('audio-unavailable');
+  if (path.extname(filePath).toLowerCase() !== '.mp3') {
+    const duration = await audioDuration(filePath);
+    if (!duration) throw failure('audio-unavailable');
+    entry.size = mp3Size(duration);
+    entry.read = (options) => mp3Chunks(filePath, options);
+  }
+  job.entries.set(filePath, entry);
+  return entry;
+}
+
 // One archive per request, written into a parts folder and moved into place only when complete,
 // so a crash never leaves a half archive that looks finished. Its size is reserved beforehand.
 async function buildArchive(job, requestId, tracks) {
   prepareDirectory();
   const entries = [];
-  for (const track of tracks) {
-    const size = await audioFileSize(track.filePath);
-    if (!size) throw failure('audio-unavailable');
-    entries.push({ name: trackEntryName(track), filePath: track.filePath, size });
-  }
+  for (const track of tracks) entries.push(await archiveEntry(job, track));
   const estimate = estimateArchiveSize(entries);
   if (estimate > config.maxArchiveBytes) throw archiveTooLarge();
   if (!(await reserveStorage(requestId, estimate))) throw failure('storage-full');
@@ -366,7 +382,8 @@ async function buildArchive(job, requestId, tracks) {
       const { archiveSize, entryCount } = await createArchive({
         outPath: partPath,
         entries,
-        signal: job.signal
+        signal: job.signal,
+        maxBytes: estimate
       });
       await fsp.rename(partPath, archiveFilePath(requestId));
       job.metrics.archiveMs = performance.now() - startedAt;

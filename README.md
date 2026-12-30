@@ -456,14 +456,15 @@ One opened from an endless mix (`list=RD…`) means the video. Spotify playlists
    ID for links and playlists, and by video ID again once a name led to a video.
 2. Missing tracks are acquired with the pipeline of `!play` and stored in the library like any other
    download. All requests share one queue (see below).
-3. The audio is packed unchanged into a ZIP in STORE mode. It is streamed from file to file, so
-   memory use does not depend on the size. The archive is written into a parts folder and moved into
+3. `ffmpeg` converts the audio to MP3 (192 kbit/s) and streams it straight into a ZIP in STORE mode.
+   The library keeps the original files, and tracks that are MP3 already are packed unchanged.
+   Memory use does not depend on the size. The archive is written into a parts folder and moved into
    place only when complete.
 4. The bot replies with a **Download ZIP** button pointing at
    `<DOWNLOAD_PUBLIC_BASE_URL>/download/<token>`. The lifetime of the link starts now.
 
 One track gives `<artist> - <title>.zip`, several give `<Discord username> icin <count> muzik.zip`.
-Files inside are named `<artist> - <title>.<original extension>`. The artist is left out when it is
+Files inside are named `<artist> - <title>.mp3`. The artist is left out when it is
 unknown or already part of the title. Names keep Unicode and stay below 255 bytes.
 
 A track that fails does not end a playlist. The result is then marked as partial and shows how many

@@ -5,7 +5,7 @@
 //
 // Acquisitions take 2 to 5 simulated seconds and starts are 500 simulated milliseconds apart. All
 // times are divided by --scale while running and multiplied again for the report, except the time
-// for the archive, which is real work and reported as measured.
+// for the archive, which is reported as measured. It does not include the conversion to MP3.
 const { fork } = require('node:child_process');
 const os = require('node:os');
 
