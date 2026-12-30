@@ -32,14 +32,16 @@ const {
 const {
   activeRequests,
   archiveFilePath,
-  archiveName,
+  closeRequestDirectory,
+  createRequestDirectory,
   directoryProblem,
   partFilePath,
-  prepareDirectory,
   releaseStorage,
-  reserveStorage
+  reserveStorage,
+  storedArchivePath,
+  trackFilePath
 } = require('./downloadStorage');
-const { audioDuration, mp3Chunks, mp3Size } = require('./mp3Service');
+const { audioDuration, convertToMp3, mp3Size } = require('./mp3Service');
 const { createTrace } = require('./perfService');
 const {
   DownloadError,
@@ -54,6 +56,7 @@ const {
 } = require('./trackAcquisitionService');
 const { createArchive, estimateArchiveSize } = require('./zipArchiveService');
 
+const RESERVE_AHEAD_BYTES = 128 * 1024 * 1024;
 // Titles yt-dlp lists for entries nobody can open.
 const UNAVAILABLE_ENTRY = /^\[(?:private|deleted|unavailable) video\]$/i;
 
@@ -89,7 +92,11 @@ class DownloadJob {
       archiveMs: 0,
       archiveBytes: 0
     };
-    this.entries = new Map(); // Audio file -> archive entry, see archiveEntry().
+    this.requestId = null;
+    this.entries = new Map(); // Audio file -> promise, see prepareTrack().
+    this.planned = []; // Archive entries whose space is reserved.
+    this.parts = 0;
+    this.reserved = 0;
     this.runs = 0;
     this.firstStart = null;
     this.lastEnd = null;
@@ -153,7 +160,7 @@ class DownloadJob {
   }
 }
 
-// Bounded archive generation: at most `limit` ZIPs are built at once, the rest wait.
+// At most `limit` tasks run at once, the rest wait.
 function createSemaphore(limit) {
   let active = 0;
   const waiting = [];
@@ -172,14 +179,17 @@ function createSemaphore(limit) {
 }
 
 const archiveQueue = createSemaphore(config.archiveConcurrency);
+const conversionQueue = createSemaphore(config.conversionConcurrency);
 
 // --- Collecting tracks ---------------------------------------------------------------------
-// Both kinds of request end as { tracks, source, failed, playlistTitle? }; tracks keep their order
-// and failed counts the ones left out.
+// Both kinds of request end as { tracks, source, failed, playlistTitle? }; tracks keep their order,
+// are converted to MP3, and failed counts the ones left out.
 
 async function collectSingle(job) {
   const { query, trace } = job;
   const found = await (queryIsUrl(query) ? findByUrl() : findByName());
+  job.progress.show(statusMessage('Converting to MP3...'));
+  await (await prepareTrack(job, found.track)).ready;
   job.metrics[found.source]++;
   return { tracks: [found.track], source: found.source, failed: 0 };
 
@@ -251,9 +261,9 @@ async function collectPlaylist(job, playlistUrl) {
 
   const found = new Array(unique.length).fill(null); // { track, source }
   const reasons = [];
-  let bytes = 0;
   let fatal = null;
   const stop = new AbortController();
+  const signal = AbortSignal.any([job.signal, stop.signal]);
   const report = (archiving = false) =>
     job.progress.show(
       progressMessage({
@@ -270,44 +280,53 @@ async function collectPlaylist(job, playlistUrl) {
     fatal ||= error;
     stop.abort();
   };
-  const accept = async (index, result) => {
-    // Not `bytes += await …`, which loses a size when two tracks finish together.
-    const { size } = await archiveEntry(job, result.track);
+  // A track counts as done when its MP3 is.
+  const accept = async (index, result, { ready }) => {
+    await ready;
     found[index] = result;
     metrics[result.source]++;
-    bytes += size;
-    if (bytes > config.maxArchiveBytes) abandon(archiveTooLarge());
   };
   const reject = (entry, error) => {
     if (error.cancelled) return;
     metrics.failed++;
     reasons.push(error.reason);
     console.warn(`[Download] ${job.id}: skipped track ${entry.id} (${error.reason})`);
-    if (error.reason === 'storage-full') abandon(error);
+    if (['storage-full', 'archive-too-large'].includes(error.reason)) abandon(error);
   };
 
-  // Library tracks need no network and do not wait for the ones that do.
+  // Library tracks need no network and do not wait for the ones that do. They are planned one by
+  // one, so that a playlist that is too large is noticed early, and converted side by side.
   const missing = [];
+  const working = [];
+  const work = (entry, task) =>
+    working.push(task.catch((error) => reject(entry, error)).then(() => report()));
+  report();
   for (const [index, entry] of unique.entries()) {
     job.throwIfCancelled();
     const track = await findLocalById(entry.id);
-    if (track)
-      await accept(index, { track, source: 'local' }).catch((error) => reject(entry, error));
-    else if (UNAVAILABLE_ENTRY.test(entry.title)) reject(entry, failure('source-unavailable'));
+    if (track) {
+      const prepared = prepareTrack(job, track, signal);
+      work(
+        entry,
+        prepared.then((value) => accept(index, { track, source: 'local' }, value))
+      );
+      await prepared.catch(() => {});
+    } else if (UNAVAILABLE_ENTRY.test(entry.title)) reject(entry, failure('source-unavailable'));
     else missing.push([index, entry]);
+    // The failure of a plan is handled a moment after it.
+    await null;
     if (fatal) throw fatal;
   }
-  report();
 
   // Queued together, but started only as the shared scheduler allows.
-  const signal = AbortSignal.any([job.signal, stop.signal]);
-  const queued = missing.map(([index, entry]) =>
-    acquireTrack(entry.id, { ...job.schedule(entry.id), signal })
-      .then((result) => accept(index, result))
-      .catch((error) => reject(entry, error))
-      .then(() => report())
-  );
-  for (const acquisition of queued) await acquisition;
+  for (const [index, entry] of missing)
+    work(
+      entry,
+      acquireTrack(entry.id, { ...job.schedule(entry.id), signal }).then(async (result) =>
+        accept(index, result, await prepareTrack(job, result.track, signal))
+      )
+    );
+  await Promise.all(working);
   job.throwIfCancelled();
   if (fatal) throw fatal;
 
@@ -346,33 +365,92 @@ function archiveTooLarge() {
   );
 }
 
-// What the archive stores for a track: { name, filePath, size, read? }. The size is an upper bound
-// when the audio still has to be converted, which happens while the archive is written.
-async function archiveEntry(job, track) {
-  const { filePath } = track;
-  const known = job.entries.get(filePath);
-  if (known) return known;
-  const entry = { name: trackEntryName(track), filePath, size: await audioFileSize(filePath) };
-  if (!entry.size) throw failure('audio-unavailable');
-  if (path.extname(filePath).toLowerCase() !== '.mp3') {
-    const duration = await audioDuration(filePath);
+// Space for everything the request writes: the archive, and the tracks converted for it. Both stay
+// until the link ends.
+function requiredStorage(entries) {
+  return entries.reduce(
+    (total, { converted, size }) => total + (converted ? size : 0),
+    estimateArchiveSize(entries)
+  );
+}
+
+// Every reservation looks at all files, so a playlist reserves space for several tracks at a time
+// while there is plenty.
+async function reserveFor(job) {
+  const required = requiredStorage(job.planned);
+  if (required <= job.reserved) return;
+  for (const bytes of [required + RESERVE_AHEAD_BYTES, required])
+    if (await reserveStorage(job.requestId, bytes)) {
+      job.reserved = Math.max(job.reserved, bytes);
+      return;
+    }
+  throw failure('storage-full');
+}
+
+// Checks a track and reserves its space. Returns { name, filePath, size, converted, source }, an
+// archive entry whose size is an upper bound until convertEntry() has written its file.
+async function planEntry(job, track) {
+  const source = track.filePath;
+  const size = await audioFileSize(source);
+  if (!size) throw failure('audio-unavailable');
+  let entry = { name: trackEntryName(track), filePath: source, size, converted: false, source };
+  if (path.extname(source).toLowerCase() !== '.mp3') {
+    const duration = await audioDuration(source);
     if (!duration) throw failure('audio-unavailable');
-    entry.size = mp3Size(duration);
-    entry.read = (options) => mp3Chunks(filePath, options);
+    const filePath = trackFilePath(job.requestId, ++job.parts);
+    entry = { ...entry, filePath, size: mp3Size(duration), converted: true };
   }
-  job.entries.set(filePath, entry);
+  job.throwIfCancelled();
+  job.planned.push(entry);
+  if (estimateArchiveSize(job.planned) > config.maxArchiveBytes) throw archiveTooLarge();
+  await reserveFor(job);
   return entry;
 }
 
-// One archive per request, written into a parts folder and moved into place only when complete,
-// so a crash never leaves a half archive that looks finished. Its size is reserved beforehand.
+function convertEntry(job, entry, signal) {
+  if (!entry.converted) return entry;
+  return conversionQueue(async () => {
+    try {
+      const size = await convertToMp3(entry.source, entry.filePath, { signal });
+      if (size > entry.size) throw new Error('The MP3 is larger than expected.');
+      entry.size = size;
+      return entry;
+    } catch (error) {
+      if (signal.aborted) throw new AcquisitionCancelled();
+      console.error(`[Download] ${job.id}: ${path.basename(entry.source)}: ${error.message}`);
+      throw failure('audio-unavailable');
+    }
+  });
+}
+
+// Plans a track and starts its conversion. Resolves once planned, to { ready }, a promise of the
+// finished entry. Tracks that share a file share the work.
+function prepareTrack(job, track, signal = job.signal) {
+  const known = job.entries.get(track.filePath);
+  if (known) return known;
+  const prepared = planEntry(job, track).then((entry) => {
+    const ready = Promise.resolve(convertEntry(job, entry, signal));
+    ready.catch(() => {}); // Whoever needs the entry handles it.
+    return { ready };
+  });
+  job.entries.set(track.filePath, prepared);
+  return prepared;
+}
+
+// Waits for what is still running for a request, then returns its reservation: from now on its files
+// count themselves. `discard` deletes them.
+async function endWork(job, { discard = false } = {}) {
+  for (const prepared of job.entries.values())
+    await prepared.then(({ ready }) => ready).catch(() => {});
+  await closeRequestDirectory(job.requestId, { discard });
+  releaseStorage(job.requestId);
+}
+
+// One archive per request, written under another name and renamed only when complete,
+// so a crash never leaves a half archive that looks finished. Its space is reserved already.
 async function buildArchive(job, requestId, tracks) {
-  prepareDirectory();
   const entries = [];
-  for (const track of tracks) entries.push(await archiveEntry(job, track));
-  const estimate = estimateArchiveSize(entries);
-  if (estimate > config.maxArchiveBytes) throw archiveTooLarge();
-  if (!(await reserveStorage(requestId, estimate))) throw failure('storage-full');
+  for (const track of tracks) entries.push(await (await prepareTrack(job, track)).ready);
 
   const partPath = partFilePath(requestId);
   try {
@@ -382,8 +460,7 @@ async function buildArchive(job, requestId, tracks) {
       const { archiveSize, entryCount } = await createArchive({
         outPath: partPath,
         entries,
-        signal: job.signal,
-        maxBytes: estimate
+        signal: job.signal
       });
       await fsp.rename(partPath, archiveFilePath(requestId));
       job.metrics.archiveMs = performance.now() - startedAt;
@@ -402,8 +479,6 @@ async function buildArchive(job, requestId, tracks) {
       'archive-failed',
       'Something went wrong while preparing the archive. Please try again later.'
     );
-  } finally {
-    releaseStorage(requestId);
   }
 }
 
@@ -444,6 +519,8 @@ async function runJob(job) {
       maxRequests: config.maxRequestsPerToken
     });
     activeRequests.add(requestId);
+    job.requestId = requestId;
+    createRequestDirectory(requestId, username);
 
     const collected = await (playlistUrl ? collectPlaylist(job, playlistUrl) : collectSingle(job));
     job.throwIfCancelled();
@@ -452,11 +529,13 @@ async function runJob(job) {
     const { archiveSize } = await buildArchive(job, requestId, tracks);
     job.throwIfCancelled();
 
+    const archivePath = storedArchivePath(requestId);
+    await endWork(job);
     const fileName = archiveFileName({ tracks, username });
     repository.linkTracks(requestId, tracks.map(getTrackKey));
     const readyAt = new Date();
     const ready = repository.markReady(requestId, {
-      archivePath: archiveName(requestId),
+      archivePath,
       archiveFilename: fileName,
       archiveSize,
       readyAt,
@@ -480,9 +559,10 @@ async function runJob(job) {
       console.error(`[Download] Request ${job.id} failed (${reason}):`, detail);
     }
     if (requestId !== null) {
+      job.cancel(); // Conversions may still be running.
+      await endWork(job, { discard: true });
       try {
         repository.markFailed(requestId);
-        await fsp.unlink(archiveFilePath(requestId)).catch(() => {});
       } catch (cleanupError) {
         console.warn('[Download] Cleanup will finish a failed request:', cleanupError.message);
       }

@@ -2,6 +2,7 @@
 // so a running bot never changes behaviour mid-request. Nothing here is secret; the public base
 // URL is shown to users as part of their download link.
 const path = require('path');
+const { availableCpus } = require('./cpuAllocation');
 const { resolveIndexPath } = require('./libraryPaths');
 
 function numberFromEnv(name, fallback, { min = 0, max = Infinity } = {}) {
@@ -54,6 +55,11 @@ const config = {
 
   // --- Archives ---
   cleanupIntervalMs: numberFromEnv('DOWNLOAD_CLEANUP_INTERVAL_MS', 60_000, { min: 5_000 }),
+  // Conversions to MP3 at the same time, in the whole bot. Each one keeps about one core busy.
+  conversionConcurrency: numberFromEnv('DOWNLOAD_CONVERSION_CONCURRENCY', availableCpus().capacity, {
+    min: 1,
+    max: 64
+  }),
   // How many ZIP archives may be generated at the same time.
   archiveConcurrency: numberFromEnv('DOWNLOAD_ARCHIVE_CONCURRENCY', 2, { min: 1 }),
   // The ZIP format used here cannot describe 4 GiB or more.

@@ -7,17 +7,18 @@
 const http = require('http');
 const fs = require('fs');
 const fsp = fs.promises;
+const path = require('path');
 const { config } = require('../core/downloadConfig');
 const { contentDisposition } = require('../core/downloadNames');
 const { DownloadRepository, tokenHash } = require('../database/downloadRepository');
 const { recordDownloadHttpRequest, recordDownloadCleanup } = require('./analyticsService');
 const {
   activeRequests,
-  archiveName,
   directoryProblem,
   listFiles,
   ownerOf,
   prepareDirectory,
+  removeEmptyDirectories,
   resolveArchivePath
 } = require('./downloadStorage');
 
@@ -232,7 +233,7 @@ async function stopDownloadHttpServer({ graceMs = config.shutdownGraceMs } = {})
   clearTimeout(force);
 }
 
-// Removes the archives of links that ended and whatever a crashed run left behind. Only files
+// Removes the files of links that ended and whatever a crashed run left behind. Only files
 // named by this service, or recorded in its table, are ever deleted, and never during a transfer
 // or while their request is being prepared. `startup` skips the age checks: nothing from before
 // the start can still be in progress.
@@ -252,7 +253,7 @@ async function runCleanup({
     const stats = await fsp.lstat(filePath).catch(() => null);
     if (!stats?.isFile()) return false;
     await fsp.unlink(filePath);
-    result.deletedArchives++;
+    if (filePath.endsWith('.zip')) result.deletedArchives++;
     result.deletedBytes += stats.size;
     return true;
   };
@@ -262,6 +263,7 @@ async function runCleanup({
     staleBefore: startup ? now : new Date(now.getTime() - STALE_PREPARING_MS),
     endedBefore: new Date(now.getTime() - config.endedLinkRetentionMs)
   });
+  const files = await listFiles();
   for (const row of candidates) {
     if (isBusy(row.id)) continue;
     try {
@@ -269,6 +271,8 @@ async function runCleanup({
       if (archivePath) await remove(archivePath);
       else if (row.archive_path)
         console.error('[Download Cleanup] Skipped an archive with an invalid stored path');
+      // The converted tracks of the request.
+      for (const { name, filePath } of files) if (ownerOf(name) === row.id) await remove(filePath);
       if (row.status === 'ready') repository.end(row.id);
       else repository.remove(row.id);
     } catch (error) {
@@ -276,13 +280,14 @@ async function runCleanup({
     }
   }
 
-  // Leftovers without a row: partial archives, and complete ones whose row never became ready.
-  const files = await listFiles();
-  const claimed = new Set(repository.allArchivePaths());
+  // Leftovers without a row that is ready: whatever an interrupted request had written.
+  const claimed = new Set(
+    repository.allArchivePaths().map((stored) => ownerOf(path.posix.basename(stored)))
+  );
   for (const { name, filePath, mtimeMs } of files) {
     const requestId = ownerOf(name);
     if (requestId === null || isBusy(requestId)) continue;
-    if (filePath === resolveArchivePath(name) && claimed.has(archiveName(requestId))) continue;
+    if (claimed.has(requestId)) continue;
     if (!startup && now.getTime() - mtimeMs < ORPHAN_MAX_AGE_MS) continue;
     try {
       if (await remove(filePath)) result.orphansRemoved++;
@@ -291,7 +296,9 @@ async function runCleanup({
     }
   }
 
-  if (result.deletedArchives) {
+  await removeEmptyDirectories();
+
+  if (result.deletedBytes) {
     recordDownloadCleanup({
       archives: result.deletedArchives,
       bytes: result.deletedBytes,

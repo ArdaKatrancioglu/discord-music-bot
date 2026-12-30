@@ -57,7 +57,7 @@ test('a library song: embed, archive name, entry name and audio, with PERF_LOGGI
   assert.deepEqual(result.fields, {
     Source: 'Local Library',
     Tracks: '1',
-    Size: '293.1 KB',
+    Size: '293.2 KB',
     Filename: 'INNA - Heaven.zip',
     'Link expires': '10 minutes'
   });
@@ -73,7 +73,7 @@ test('a library song: embed, archive name, entry name and audio, with PERF_LOGGI
   assert.equal(others.length, 0);
   assert.equal(entry.name, 'INNA - Heaven.mp3');
   assert.deepEqual(entry.data, harness.audioOf('heavenheave', 300_000), 'all of the audio');
-  assert.equal(entry.method, 0);
+  assert.equal(entry.method, 8, 'DEFLATE');
   assert.equal(entry.mode, 0o100644, 'readable after unzip on Linux and macOS');
   assert.equal(runs.length, 0, 'nothing was requested from the provider');
   const token = result.path.split('/').pop();

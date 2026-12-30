@@ -3,11 +3,11 @@
 // YouTube Music. Load it after scripts/test-env.js, which provides a disposable library, and set
 // environment variables before. It lives here because node --test runs every file below test/.
 const childProcess = require('node:child_process');
+const crypto = require('node:crypto');
 const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
-const { PassThrough } = require('node:stream');
 const zlib = require('node:zlib');
 
 process.env.DOWNLOAD_PUBLIC_BASE_URL ??= 'https://music.example.com';
@@ -58,23 +58,38 @@ function answer(kind, args) {
   };
 }
 
-// Deterministic, so a test can compare what arrived with what the "provider" sent.
+// Deterministic, so a test can compare what arrived with what the "provider" sent, and as hard to
+// compress as real audio.
 function audioOf(id, size = 4096) {
-  return Buffer.alloc(size, `audio of ${id};`);
+  const key = crypto.createHash('md5').update(id).digest();
+  return crypto.createCipheriv('aes-128-ctr', key, Buffer.alloc(16)).update(Buffer.alloc(size));
 }
+
+// What the conversions did, and how long each one takes at least.
+const conversions = { active: 0, peak: 0, durationMs: 0 };
 
 // The audio here is not real, so "converting" it to MP3 keeps the bytes. The reported length fits
 // their number at the bitrate of the real conversion.
 function fakeFfmpeg(args) {
   const input = args[args.indexOf('-i') + 1];
   const proc = Object.assign(new EventEmitter(), {
-    stdout: new PassThrough(),
     stderr: new EventEmitter(),
     kill() {}
   });
-  if (args.at(-1) === 'pipe:1') {
-    fs.createReadStream(input).pipe(proc.stdout);
-    proc.stdout.on('end', () => proc.emit('close', 0));
+  const output = args.at(-1);
+  if (output !== input) {
+    conversions.peak = Math.max(conversions.peak, ++conversions.active);
+    fs.promises
+      .copyFile(input, output)
+      .then(() => sleep(conversions.durationMs))
+      .then(
+        () => 0,
+        () => 1
+      )
+      .then((code) => {
+        conversions.active--;
+        proc.emit('close', code);
+      });
   } else
     setImmediate(() => {
       const seconds = fs.statSync(input).size / 24_000;
@@ -232,7 +247,9 @@ function readZip(buffer) {
     const nameLength = buffer.readUInt16LE(at + 28);
     const local = buffer.readUInt32LE(at + 42);
     const start = local + 30 + buffer.readUInt16LE(local + 26) + buffer.readUInt16LE(local + 28);
-    const data = buffer.subarray(start, start + buffer.readUInt32LE(at + 24));
+    const stored = buffer.subarray(start, start + buffer.readUInt32LE(at + 20));
+    const data = buffer.readUInt16LE(at + 10) === 8 ? zlib.inflateRawSync(stored) : stored;
+    if (data.length !== buffer.readUInt32LE(at + 24)) throw new Error('size mismatch');
     if (zlib.crc32(data) !== buffer.readUInt32LE(at + 16)) throw new Error('checksum mismatch');
     entries.push({
       name: buffer.toString('utf8', at + 46, at + 46 + nameLength),
@@ -249,6 +266,7 @@ const harness = {
   addLibraryTrack,
   audioOf,
   config,
+  conversions,
   createUser,
   downloadHttp,
   getDatabase,

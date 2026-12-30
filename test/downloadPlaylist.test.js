@@ -343,6 +343,26 @@ test('progress is one message, edited at intervals, with counts that add up', as
   }
 });
 
+test('tracks are converted side by side and count as done only when they are MP3', async () => {
+  const { conversions } = harness;
+  const limit = config.conversionConcurrency;
+  const count = 2 * limit + 1;
+  const { url } = await createPlaylist(count, { local: count });
+  Object.assign(conversions, { peak: 0, durationMs: 150 });
+  try {
+    const { sent } = await download(url);
+    assert.equal(conversions.peak, limit, 'every place is used, never more');
+    const texts = sent.edits.map(({ embeds }) => embeds[0].description);
+    const done = texts.flatMap((text) => /Progress: (\d+)/.exec(text)?.[1] ?? []).map(Number);
+    assert.equal(done[0], 0, 'found is not done');
+    assert.ok(done.some((n) => n > 0 && n < count), `progress ${done}`);
+    for (const text of texts)
+      if (/Creating the ZIP/.test(text)) assert.match(text, new RegExp(`${count} / ${count} `));
+  } finally {
+    conversions.durationMs = 0;
+  }
+});
+
 test('the metrics of a playlist reach the log and the statistics', async () => {
   const { url } = await createPlaylist(6, { local: 2, video: { durationMs: 60 } });
   await download(url);

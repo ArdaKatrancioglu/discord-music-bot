@@ -132,6 +132,12 @@ test('unknown, malformed and expired tokens map to 404 and 410', async () => {
 test('stored archive paths are confined to the download directory', () => {
   for (const name of ['music-download-1.zip', '1.zip'])
     assert.equal(downloadHttp.resolveArchivePath(name), path.join(DOWNLOAD_DIR, name));
+  assert.equal(
+    downloadHttp.resolveArchivePath('_temp_download_bob_123/music-download-1.zip'),
+    path.join(DOWNLOAD_DIR, '_temp_download_bob_123', 'music-download-1.zip')
+  );
+  for (const bad of ['../music-download-1.zip', 'other/1.zip', '_temp_download_b_1/../1.zip'])
+    assert.equal(downloadHttp.resolveArchivePath(bad), null, bad);
   assert.equal(downloadHttp.resolveArchivePath('song.webm'), null);
   assert.equal(downloadHttp.resolveArchivePath('../escape.zip'), null);
   assert.equal(downloadHttp.resolveArchivePath('..\\escape.zip'), null);

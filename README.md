@@ -456,11 +456,13 @@ One opened from an endless mix (`list=RD…`) means the video. Spotify playlists
    ID for links and playlists, and by video ID again once a name led to a video.
 2. Missing tracks are acquired with the pipeline of `!play` and stored in the library like any other
    download. All requests share one queue (see below).
-3. `ffmpeg` converts the audio to MP3 (192 kbit/s) and streams it straight into a ZIP in STORE mode.
-   The library keeps the original files, and tracks that are MP3 already are packed unchanged.
-   Memory use does not depend on the size. The archive is written into a parts folder and moved into
-   place only when complete.
-4. The bot replies with a **Download ZIP** button pointing at
+3. `ffmpeg` converts the audio to MP3 (192 kbit/s), one process per track and as many at once as
+   there are CPU cores, at a lower priority than playback. A track counts as done in the progress
+   when its MP3 is. The library keeps the original files; tracks that are MP3 already stay as is.
+4. The MP3 files are streamed into a ZIP with normal compression (DEFLATE, zlib's default level), so
+   memory use does not depend on the size. MP3 is compressed already, so this saves only a few
+   percent. The archive gets its final name only when complete.
+5. The bot replies with a **Download ZIP** button pointing at
    `<DOWNLOAD_PUBLIC_BASE_URL>/download/<token>`. The lifetime of the link starts now.
 
 One track gives `<artist> - <title>.zip`, several give `<Discord username> icin <count> muzik.zip`.
@@ -501,15 +503,19 @@ provider, without network access and without touching the library.
 
 ### Temporary files
 
-- A maintenance pass removes the archives of expired, exhausted and failed requests. It never removes
-  one during a transfer or while its request is being prepared. A transfer ends when it makes no
+- Every request has its own folder `_temp_download_<Discord username>_<timestamp>` in `DOWNLOAD_DIR`,
+  with its MP3 files and its archive. A request therefore needs about twice the size of its archive.
+- A maintenance pass removes the whole folder once the link has expired (10 minutes by default) or is
+  exhausted. A failed or cancelled request removes its folder at once. The pass never removes one
+  during a transfer or while its request is being prepared. A transfer ends when it makes no
   progress for `DOWNLOAD_TRANSFER_IDLE_SECONDS`, or after `DOWNLOAD_TRANSFER_MAX_SECONDS` in total.
 - Whatever a crash left behind is removed at the next start, before the bot accepts commands.
-- Only regular files named `music-download-<number>.zip`, or recorded in the bot's own table, are ever
-  deleted. The bot refuses to use a `DOWNLOAD_DIR` that contains the application or the library data,
-  or overlaps the music or cache directory, also when it does so through a link.
-- The size of an archive is reserved before it is written, so simultaneous requests cannot exceed
-  `DOWNLOAD_MAX_STORAGE_BYTES` together.
+- Only regular files named `music-download-<number>.zip` (or `.zip.part`) and
+  `music-download-<number>-<number>.mp3`, or recorded in the bot's own table, are ever deleted, and
+  folders only when empty. The bot refuses to use a `DOWNLOAD_DIR` that contains the application or
+  the library data, or overlaps the music or cache directory, also when it does so through a link.
+- The space for an archive and its converted tracks is reserved before they are written, so
+  simultaneous requests cannot exceed `DOWNLOAD_MAX_STORAGE_BYTES` together.
 
 ### Configuration
 
@@ -527,6 +533,7 @@ request is refused before any work is done.
 | `DOWNLOAD_TRANSFER_MAX_SECONDS` | `3600` | Ends any transfer after this time (minimum 60). |
 | `DOWNLOAD_DIR` | `<data dir>/downloads` | Where temporary archives live. |
 | `DOWNLOAD_CLEANUP_INTERVAL_MS` | `60000` | Maintenance pass interval (minimum 5000). |
+| `DOWNLOAD_CONVERSION_CONCURRENCY` | CPU cores | MP3 conversions at the same time (at most 64). |
 | `DOWNLOAD_ARCHIVE_CONCURRENCY` | `2` | ZIP archives built at the same time. |
 | `DOWNLOAD_MAX_ARCHIVE_BYTES` | 1 GiB | Largest single archive (at most 4095 MiB). |
 | `DOWNLOAD_MAX_STORAGE_BYTES` | 2 GiB | All temporary archives together. |

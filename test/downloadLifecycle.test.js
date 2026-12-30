@@ -20,7 +20,7 @@ const { runCleanup } = downloadHttp;
 
 const BIG = 24 * 1024 * 1024; // More than the socket buffers of both sides hold.
 const archives = process.env.DOWNLOAD_DIR;
-const parts = path.join(archives, '.parts');
+const parts = path.join(archives, '.parts'); // Of earlier versions.
 const defaults = { ...config };
 const repository = () => new DownloadRepository();
 const newestRow = () =>
@@ -104,6 +104,43 @@ test('ten minutes start when the archive is ready, and cleanup respects them', a
   assert.ok(!fs.existsSync(archiveOf(row)));
 });
 
+test('the folder of a request has everything it made, and goes as a whole with the link', async () => {
+  const before = fs.readdirSync(archives);
+  const user = createUser('some.user');
+  await user.say('download https://youtu.be/smallsmall1');
+  const { path: link } = await user.result();
+  const row = newestRow();
+  const [folder, ...others] = fs.readdirSync(archives).filter((name) => !before.includes(name));
+  assert.equal(others.length, 0);
+  assert.match(folder, /^_temp_download_some\.user_\d{13}$/);
+  const contents = () => fs.readdirSync(path.join(archives, folder)).sort();
+  const expected = [`music-download-${row.id}-1.mp3`, `music-download-${row.id}.zip`];
+  assert.deepEqual(contents(), expected);
+
+  await runCleanup({ now: new Date(Date.parse(row.expires_at) - 1000) });
+  for (const name of expected) age(path.join(archives, folder, name), 5);
+  await runCleanup();
+  assert.deepEqual(contents(), expected, 'complete until the link expires');
+  await runCleanup({ now: new Date(Date.parse(row.expires_at) + 1000) });
+  assert.ok(!fs.existsSync(path.join(archives, folder)));
+  assert.equal((await request(link)).status, 410);
+});
+
+test('a cancelled request leaves no folder', async () => {
+  const before = fs.readdirSync(archives);
+  const user = createUser('changedmind');
+  harness.conversions.durationMs = 200;
+  try {
+    const sent = await user.say('download https://youtu.be/smallsmall1');
+    await until(() => harness.conversions.active, 'the conversion');
+    await user.say('download cancel');
+    assert.equal((await user.result(sent)).description, 'Download cancelled.');
+  } finally {
+    harness.conversions.durationMs = 0;
+  }
+  assert.deepEqual(fs.readdirSync(archives), before);
+});
+
 test('an expired archive disappears by itself and the link keeps saying that it expired', async () => {
   config.tokenTtlSeconds = 1;
   await downloadHttp.startDownloadMaintenance({ intervalMs: 50 });
@@ -183,7 +220,8 @@ test('a request in progress keeps its row and files however old they are', async
   const user = createUser('patient');
   await user.say('download https://youtu.be/verylongone');
   const { id } = newestRow();
-  const part = path.join(parts, `music-download-${id}.zip`);
+  const folder = fs.readdirSync(archives).find((name) => name.startsWith('_temp_download_patient_'));
+  const part = path.join(archives, folder, `music-download-${id}.zip.part`);
   fs.writeFileSync(part, 'being written');
   await runCleanup({ now: later(5 * 3600_000) });
   await runCleanup({ startup: true });
@@ -200,6 +238,7 @@ test('only files of the service are removed, and only orphans', async () => {
   const foreign = ['holiday.zip', '2024.zip', 'song.webm', 'music-download-1.zip.bak'].map((name) =>
     path.join(archives, name)
   );
+  fs.mkdirSync(parts);
   for (const file of [...mine, ...foreign]) fs.writeFileSync(file, 'x');
 
   await runCleanup();
@@ -282,7 +321,8 @@ test('simultaneous archives cannot exceed the storage limit together', async () 
     await harness.addLibraryTrack({ id: `storage000${index}`, title: `Storage ${index}`, size });
     users.push(createUser(`storage-${index}`));
   }
-  config.maxStorageBytes = 2_000_000;
+  // Room for two: a request needs space for its MP3 and for its archive.
+  config.maxStorageBytes = 3_850_000;
   await Promise.all(users.map((user, i) => user.say(`download https://youtu.be/storage000${i}`)));
   const results = await Promise.all(users.map((user) => user.result()));
   assert.equal(results.filter(({ title }) => title === 'Download ready').length, 2);
@@ -319,13 +359,19 @@ test('a bot killed while writing an archive leaves nothing after its restart', (
     const user = harness.createUser();
     await user.say('download https://youtu.be/keptkeptke1');
     await user.result();
-    const parts = path.join(process.env.DOWNLOAD_DIR, '.parts');
-    setInterval(() => { if (fs.readdirSync(parts).length) process.kill(process.pid, 'SIGKILL'); }, 1);
+    const root = process.env.DOWNLOAD_DIR;
+    const known = fs.readdirSync(root);
+    setInterval(() => {
+      const folder = fs.readdirSync(root).find((name) => !known.includes(name));
+      if (folder && fs.readdirSync(path.join(root, folder)).length) process.kill(process.pid, 'SIGKILL');
+    }, 1);
     await user.say('download https://youtu.be/hugehugehu1');
   `);
   assert.ok(died.killed, died.stderr);
-  const partials = path.join(library, 'downloads', '.parts');
-  assert.equal(fs.readdirSync(partials).length, 1, 'the crash left a partial archive');
+  const folders = () => fs.readdirSync(path.join(library, 'downloads')).sort();
+  const [kept, interrupted] = folders();
+  const leftovers = fs.readdirSync(path.join(library, 'downloads', interrupted));
+  assert.equal(leftovers.length, 1, 'the crash left a partial file');
   const music = fs.readdirSync(path.join(library, 'music'));
 
   const restarted = run(`
@@ -338,11 +384,7 @@ test('a bot killed while writing an archive leaves nothing after its restart', (
     console.log(JSON.stringify({ before, after: rows() }));
   `);
   assert.deepEqual(restarted, { before: ['ready', 'preparing'], after: ['ready'] });
-  assert.deepEqual(fs.readdirSync(partials), []);
-  assert.deepEqual(
-    fs.readdirSync(path.join(library, 'downloads')).sort(),
-    ['.parts', 'music-download-1.zip'],
-    'a link that was already given out still works'
-  );
+  assert.deepEqual(folders(), [kept], 'a link that was already given out still works');
+  assert.equal(fs.readdirSync(path.join(library, 'downloads', kept)).length, 2);
   assert.deepEqual(fs.readdirSync(path.join(library, 'music')), music, 'the music is untouched');
 });

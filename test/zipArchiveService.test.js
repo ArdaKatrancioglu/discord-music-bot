@@ -1,9 +1,10 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { randomBytes } = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { crc32 } = require('zlib');
+const { crc32, inflateRawSync } = require('zlib');
 
 const {
   createArchive,
@@ -38,13 +39,15 @@ function readZip(buffer) {
   const localName = buffer.toString('utf8', localOffset + 30, localOffset + 30 + localNameLength);
   const localMethod = buffer.readUInt16LE(localOffset + 8);
   const localCrc = buffer.readUInt32LE(localOffset + 14);
+  const localCompressed = buffer.readUInt32LE(localOffset + 18);
   const localSize = buffer.readUInt32LE(localOffset + 22);
+  assert.equal(buffer.readUInt32LE(centralOffset + 20), localCompressed);
   const dataOffset = localOffset + 30 + localNameLength + buffer.readUInt16LE(localOffset + 28);
-  const data = buffer.subarray(dataOffset, dataOffset + localSize);
+  const data = inflateRawSync(buffer.subarray(dataOffset, dataOffset + localCompressed));
   return { name, method, flags, crc, size, localName, localMethod, localCrc, localSize, data };
 }
 
-test('archives store files without compression and keep Unicode names intact', async () => {
+test('archives compress files and keep Unicode names intact', async () => {
   const contents = Buffer.concat([
     Buffer.from('Şarkı adı — özel karakterler: çğöüış 中文 🎵\n'),
     Buffer.alloc(200000, 3)
@@ -60,14 +63,15 @@ test('archives store files without compression and keep Unicode names intact', a
   const entry = readZip(buffer);
   assert.equal(entry.name, 'Şarkı Adı (Official Audio).opus');
   assert.equal(entry.localName, entry.name);
-  assert.equal(entry.method, 0, 'STORE mode');
-  assert.equal(entry.localMethod, 0, 'STORE mode in local header');
+  assert.equal(entry.method, 8, 'DEFLATE');
+  assert.equal(entry.localMethod, 8, 'DEFLATE in local header');
+  assert.ok(buffer.length < contents.length / 10, 'repetitive data shrinks');
   assert.ok(entry.flags & 0x0800, 'UTF-8 filename flag set');
   assert.equal(entry.crc, crc32(contents) >>> 0);
   assert.equal(entry.size, contents.length);
   assert.equal(entry.localSize, contents.length);
   assert.equal(entry.localCrc, crc32(contents) >>> 0);
-  assert.deepEqual(entry.data, contents, 'stored bytes match the source exactly');
+  assert.deepEqual(entry.data, contents, 'the unpacked bytes match the source exactly');
   assert.equal(result.entryCount, 1);
   assert.equal(result.archiveSize, buffer.length);
   assert.ok(
@@ -76,6 +80,20 @@ test('archives store files without compression and keep Unicode names intact', a
   );
   fs.rmSync(path.dirname(source), { recursive: true, force: true });
   fs.rmSync(outPath, { force: true });
+});
+
+test('the estimate also covers data that cannot be compressed, of any size', async () => {
+  for (const size of [0, 1, 5000, 3_000_000]) {
+    const source = tempFile('noise.mp3', randomBytes(size));
+    const outPath = `${source}.zip`;
+    const { archiveSize } = await createArchive({
+      outPath,
+      entries: [{ name: 'n.mp3', filePath: source }]
+    });
+    assert.deepEqual(readZip(fs.readFileSync(outPath)).data, fs.readFileSync(source));
+    assert.ok(estimateArchiveSize([{ name: 'n.mp3', size }]) >= archiveSize, `${size} bytes`);
+    fs.rmSync(path.dirname(source), { recursive: true, force: true });
+  }
 });
 
 test('the archive interface accepts multiple tracks for future batch downloads', async () => {
